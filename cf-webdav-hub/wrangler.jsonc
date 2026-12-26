@@ -1,24 +1,11 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "cf-webdav-hub",
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "webdav-html",
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
   "assets": {
     "directory": "./public",
     "binding": "ASSETS"
-  },
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "cf-webdav-hub-db",
-      // 部署前请在 Cloudflare Dashboard 创建 D1 数据库并替换为真实的 database_id
-      // 或者在 Worker Settings -> Bindings 中直接绑定名为 DB 的 D1 数据库
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
-    }
-  ],
-  "vars": {
-    "APP_NAME": "WebDAV Hub",
-    "ALLOW_PRIVATE_URLS": "false"
   },
   "observability": {
     "enabled": true
