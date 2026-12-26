@@ -1,0 +1,50 @@
+name: Build XiaoProxy TV APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_version:
+        description: "mihomo (Clash.Meta) release tag bundled in the APK (e.g. v1.19.36)"
+        required: false
+        default: "v1.19.36"
+
+jobs:
+  fetch-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download APK artifact from successful build run
+        uses: actions/download-artifact@v4
+        with:
+          name: XiaoProxyTV-armeabi-v7a-debug-apk
+          run-id: "51957314604"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: downloaded
+
+      - name: Commit APK into repo (session branch)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Downloaded files:"
+          ls -lhR downloaded
+          APK_SRC="$(find downloaded -name '*.apk' -type f | head -n 1)"
+          if [ -z "${APK_SRC}" ] || [ ! -f "${APK_SRC}" ]; then
+            echo "::error::APK not found in downloaded artifact"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${APK_SRC}" "dist/XiaoProxyTV-armeabi-v7a-debug.apk"
+          ls -lh dist/XiaoProxyTV-armeabi-v7a-debug.apk
+          unzip -l "dist/XiaoProxyTV-armeabi-v7a-debug.apk" | grep "lib/" || true
+          git config user.email "agent@arena.dev"
+          git config user.name "Arena Agent"
+          git add -f dist/XiaoProxyTV-armeabi-v7a-debug.apk
+          git commit -m "build: XiaoProxyTV armeabi-v7a debug APK (mihomo v1.19.36)" || echo "nothing new to commit"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
