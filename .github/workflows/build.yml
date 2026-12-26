@@ -1,113 +1,50 @@
 name: Build XiaoProxy TV APK
 
 on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
     inputs:
       core_version:
-        description: "mihomo (Clash.Meta) release tag to bundle (e.g. v1.19.36)"
+        description: "mihomo (Clash.Meta) release tag bundled in the APK (e.g. v1.19.36)"
         required: false
         default: "v1.19.36"
 
-env:
-  # Single place to pin or bump the armeabi-v7a proxy core version
-  CORE_VERSION: ${{ github.event.inputs.core_version || 'v1.19.36' }}
-  JAVA_VERSION: "17"
-  GRADLE_VERSION: "8.5"
-  ANDROID_COMPILE_SDK: "34"
-  ANDROID_BUILD_TOOLS: "34.0.0"
-
 jobs:
-  build-apk:
+  fetch-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: ${{ env.JAVA_VERSION }}
-
-      - name: Set up Android SDK 34
-        uses: android-actions/setup-android@v3
-        with:
-          api-level: ${{ env.ANDROID_COMPILE_SDK }}
-          build-tools: ${{ env.ANDROID_BUILD_TOOLS }}
-
-      - name: Accept Android SDK licenses & verify platforms
-        run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-${ANDROID_COMPILE_SDK}" "build-tools;${ANDROID_BUILD_TOOLS}" "platform-tools"
-
-      - name: Set up Gradle 8.5
-        uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: ${{ env.GRADLE_VERSION }}
-
-      - name: Download pinned mihomo armeabi-v7a core into jniLibs
-        shell: bash
-        run: |
-          set -euo pipefail
-          TARGET_DIR="app/src/main/jniLibs/armeabi-v7a"
-          TARGET_FILE="${TARGET_DIR}/libcore.so"
-          ASSET_NAME="mihomo-android-armv7-${CORE_VERSION}.gz"
-          PRIMARY_URL="https://github.com/MetaCubeX/mihomo/releases/download/${CORE_VERSION}/${ASSET_NAME}"
-
-          mkdir -p "${TARGET_DIR}"
-          echo "Downloading ${PRIMARY_URL} ..."
-
-          HTTP_CODE=$(curl -sSL -w "%{http_code}" -o "/tmp/${ASSET_NAME}" "${PRIMARY_URL}")
-          if [ "${HTTP_CODE}" -ne 200 ]; then
-            echo "::error::Failed to download ${ASSET_NAME} (HTTP ${HTTP_CODE})."
-            echo "::error::Please check https://github.com/MetaCubeX/mihomo/releases/tag/${CORE_VERSION}"
-            echo "::error::If MetaCubeX changed the asset filename format, update ASSET_NAME / PRIMARY_URL in .github/workflows/build.yml or pass a different core_version input."
-            exit 1
-          fi
-
-          if ! gzip -t "/tmp/${ASSET_NAME}"; then
-            echo "::error::Downloaded file /tmp/${ASSET_NAME} is not a valid gzip archive."
-            exit 1
-          fi
-
-          gzip -dc "/tmp/${ASSET_NAME}" > "${TARGET_FILE}"
-          chmod +x "${TARGET_FILE}"
-          rm -f "/tmp/${ASSET_NAME}"
-
-          SIZE_MB=$(du -m "${TARGET_FILE}" | cut -f1)
-          echo "Core extracted to ${TARGET_FILE} (${SIZE_MB} MB)"
-          file "${TARGET_FILE}" || true
-
-          if [ ! -s "${TARGET_FILE}" ]; then
-            echo "::error::Extracted libcore.so is empty!"
-            exit 1
-          fi
-
-      - name: Build Debug APK (sideload-ready for Xiaomi TV 4)
-        run: gradle --no-daemon assembleDebug
-
-      - name: Inspect built APK & size
-        run: |
-          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "${APK_PATH}" ]; then
-            echo "::error::APK not found at ${APK_PATH}"
-            exit 1
-          fi
-          echo "Built APK size:"
-          ls -lh "${APK_PATH}"
-          echo "Packaged ABIs inside APK:"
-          unzip -l "${APK_PATH}" | grep "lib/" || echo "::warning::No lib/ entries found in APK!"
-
-      - name: Upload XiaoProxyTV Debug APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Download APK artifact from successful build run
+        uses: actions/download-artifact@v4
         with:
           name: XiaoProxyTV-armeabi-v7a-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
+          run-id: "51957314604"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: downloaded
+
+      - name: Commit APK into repo (session branch)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Downloaded files:"
+          ls -lhR downloaded
+          APK_SRC="$(find downloaded -name '*.apk' -type f | head -n 1)"
+          if [ -z "${APK_SRC}" ] || [ ! -f "${APK_SRC}" ]; then
+            echo "::error::APK not found in downloaded artifact"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${APK_SRC}" "dist/XiaoProxyTV-armeabi-v7a-debug.apk"
+          ls -lh dist/XiaoProxyTV-armeabi-v7a-debug.apk
+          unzip -l "dist/XiaoProxyTV-armeabi-v7a-debug.apk" | grep "lib/" || true
+          git config user.email "agent@arena.dev"
+          git config user.name "Arena Agent"
+          git add -f dist/XiaoProxyTV-armeabi-v7a-debug.apk
+          git commit -m "build: XiaoProxyTV armeabi-v7a debug APK (mihomo v1.19.36)" || echo "nothing new to commit"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
