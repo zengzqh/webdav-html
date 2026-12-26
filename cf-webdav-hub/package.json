@@ -1,0 +1,17 @@
+{
+  "name": "cf-webdav-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers multi-user WebDAV manager with server-side streaming remote URL upload and real-time progress tracking.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail",
+    "db:init": "wrangler d1 execute DB --remote --file=./schema.sql",
+    "db:init:local": "wrangler d1 execute DB --local --file=./schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
+}
