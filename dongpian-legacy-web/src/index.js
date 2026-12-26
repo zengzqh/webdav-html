@@ -2,27 +2,37 @@
  * dongpian-legacy-web
  * Legacy WebView & TV-friendly Cloudflare Workers gateway/proxy for https://dongpian.ai
  *
- * ZERO-REDIRECT DESIGN:
- *   - All upstream 301/302/303/307/308 redirects are followed server-side inside the Worker.
+ * ZERO-REDIRECT & DYNAMIC MULTI-ORIGIN DESIGN:
+ *   - All upstream 301/302/303/307/308 HTTP redirects are followed server-side (up to 8 hops,
+ *     across public domains with SSRF protection & cookie propagation).
+ *   - Server-side interstitial/dispatch follower also resolves <meta http-equiv="refresh">
+ *     and simple JS redirects (e.g. window.location.replace('https://...')) on splash pages.
+ *   - Multi-line dispatch pages surface candidate origin URLs as big TV-remote-friendly buttons.
+ *   - Tracks the currently assigned dynamic origin in cookie `dp_origin` so root-relative paths
+ *     (/watch/123, /static/app.js) keep resolving against the assigned origin.
  *   - NEVER returns 3xx status codes, Location headers, Refresh headers, or <meta http-equiv="refresh">.
- *   - Login, logout, mode switching, and auto-reader detection ALL return 200 OK HTML directly with Set-Cookie.
+ *   - Login, logout, origin switching, and mode switching ALL return 200 OK HTML directly.
  *
  * Endpoints:
  *   /__healthz          Health check JSON (unauthenticated)
- *   /__login__          Optional password gate (when ACCESS_PASSWORD is set; returns 200 OK directly on success)
+ *   /__login__          Optional password gate (when ACCESS_PASSWORD is set; 200 OK directly on success)
  *   /__logout__         Clear auth cookie and render home/login directly
  *   /__mode__/proxy     Set proxy mode cookie and render proxied page directly (200 OK)
  *   /__mode__/reader    Set reader mode cookie and render Reader Mode directly (200 OK)
+ *   /__go__?url=...     Switch active origin & render Proxy Mode directly (200 OK)
+ *   /__origin__         View/change/reset the assigned dynamic origin (200 OK, zero redirect)
  *   /__reader__?url=... Pure HTML4/ES5 TV-friendly Reader & direct media mode
  *   /__stream__?url=... Streaming media/image/HLS proxy (supports Range & .m3u8 rewrite)
- *   /*                  Full reverse proxy to TARGET_ORIGIN with ES5 polyfills & TV toolbar
+ *   /*                  Full reverse proxy to active origin with ES5 polyfills & TV toolbar
  */
 
 var AUTH_COOKIE_NAME = 'dp_auth';
 var MODE_COOKIE_NAME = 'dp_mode';
+var ORIGIN_COOKIE_NAME = 'dp_origin';
 var AUTH_SALT = 'dongpian-legacy-web-hmac-v1:';
 var AUTH_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 var MAX_REDIRECTS = 8;
+var MAX_INTERSTITIAL_BYTES = 24576; // 24 KB threshold for JS interstitial inspection
 
 var STRIP_RESPONSE_HEADERS = [
   'content-security-policy',
@@ -71,7 +81,6 @@ function getConfig(env) {
 
   const rawMode = (env && env.DEFAULT_MODE ? String(env.DEFAULT_MODE) : 'auto').trim().toLowerCase();
   const defaultMode = rawMode === 'proxy' || rawMode === 'reader' ? rawMode : 'auto';
-
   const accessPassword = env && env.ACCESS_PASSWORD ? String(env.ACCESS_PASSWORD).trim() : '';
 
   return {
@@ -80,6 +89,17 @@ function getConfig(env) {
     defaultMode,
     accessPassword,
   };
+}
+
+function resolveActiveOrigin(cookies, cfg) {
+  const candidate = cookies && cookies[ORIGIN_COOKIE_NAME] ? String(cookies[ORIGIN_COOKIE_NAME]).trim() : '';
+  if (candidate) {
+    const check = validateTargetUrl(candidate, cfg.targetOrigin, true);
+    if (check.ok) {
+      return check.url.origin;
+    }
+  }
+  return cfg.targetOrigin;
 }
 
 function parseCookies(cookieHeader) {
@@ -144,7 +164,7 @@ function appendSetCookies(response, setCookieList) {
   headers.delete('location');
   headers.delete('refresh');
   for (let i = 0; i < setCookieList.length; i++) {
-    headers.append('set-cookie', setCookieList[i]);
+    if (setCookieList[i]) headers.append('set-cookie', setCookieList[i]);
   }
   return new Response(response.body, {
     status: response.status,
@@ -308,7 +328,198 @@ export function validateTargetUrl(rawUrl, targetOrigin, allowPublicExternal = fa
 }
 
 /* -------------------------------------------------------------------------- */
-/* Server-Side Redirect Follower (ZERO redirects leaked to client)            */
+/* Interstitial / Dispatch Page Detection                                     */
+/* -------------------------------------------------------------------------- */
+
+function collapseSimpleStringConcat(jsText) {
+  // Collapse simple JS string concatenation like "https://" + "node.com" + "/"
+  let out = String(jsText || '');
+  for (let i = 0; i < 4; i++) {
+    const next = out.replace(/(['"])([^'"]*)\1\s*\+\s*(['"])([^'"]*)\3/g, (_, q1, a, q2, b) => {
+      return q1 + a + b + q1;
+    });
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function isLikelySiteCandidate(absUrl, currentUrl) {
+  let parsed;
+  try {
+    parsed = new URL(absUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (isPrivateOrBlockedHostname(parsed.hostname)) return false;
+
+  // Exclude obvious asset/infra hosts & extensions
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'fonts.googleapis.com' ||
+    host === 'fonts.gstatic.com' ||
+    host === 'www.w3.org' ||
+    host === 'schema.org' ||
+    host === 'cloudflare.com' ||
+    host === 'www.cloudflare.com' ||
+    host.endsWith('.googleapis.com') ||
+    host.endsWith('.gstatic.com') ||
+    host.endsWith('.google-analytics.com')
+  ) {
+    return false;
+  }
+  if (/\.(js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|json|xml|map|m3u8|mp4|ts)(\?|$)/i.test(parsed.pathname)) {
+    return false;
+  }
+
+  try {
+    const cur = new URL(currentUrl);
+    if (parsed.toString() === cur.toString()) return false;
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
+export function detectInterstitialRedirect(html, currentUrl) {
+  const source = String(html || '');
+  const candidates = [];
+  const seen = new Set();
+
+  function addCandidate(raw, allowSameOrigin = false) {
+    const cleaned = decodeHtmlEntities(unescapeJsonUrl(raw || '')).trim();
+    if (!cleaned || cleaned.startsWith('#') || /^javascript:/i.test(cleaned) || /^data:/i.test(cleaned)) {
+      return null;
+    }
+    let abs;
+    try {
+      abs = new URL(cleaned, currentUrl).toString();
+    } catch {
+      return null;
+    }
+    if (!isLikelySiteCandidate(abs, currentUrl)) return null;
+    if (!allowSameOrigin) {
+      try {
+        if (new URL(abs).origin === new URL(currentUrl).origin) return null;
+      } catch {
+        return null;
+      }
+    }
+    if (!seen.has(abs)) {
+      seen.add(abs);
+      candidates.push(abs);
+    }
+    return abs;
+  }
+
+  // 1. <meta http-equiv="refresh" content="0;url=https://...">
+  const metaRegex = /<meta\b[^>]*\bhttp-equiv\s*=\s*["']?refresh["']?[^>]*>/gi;
+  let mm;
+  while ((mm = metaRegex.exec(source)) !== null) {
+    const contentMatch = mm[0].match(/\bcontent\s*=\s*(["'])([\s\S]*?)\1/i) ||
+      mm[0].match(/\bcontent\s*=\s*([^\s>]+)/i);
+    const contentVal = contentMatch ? (contentMatch[2] !== undefined ? contentMatch[2] : contentMatch[1]) : '';
+    const urlMatch = decodeHtmlEntities(contentVal).match(/\burl\s*=\s*(['"]?)([^'";\s>]+)\1/i);
+    if (urlMatch && urlMatch[2]) {
+      const target = addCandidate(urlMatch[2], true);
+      if (target) {
+        return {
+          autoUrl: target,
+          candidates: [target],
+          reason: 'meta-refresh',
+        };
+      }
+    }
+  }
+
+  // Compute visible text length (excluding scripts/styles/tags) to identify short splash/dispatch pages
+  const visibleText = source
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const isShortSplash = source.length <= MAX_INTERSTITIAL_BYTES || visibleText.length <= 600;
+
+  // 2. Scan <script> blocks for explicit redirects and candidate URL arrays
+  const scriptRegex = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  const explicitRedirects = [];
+  const explicitSeen = new Set();
+  let sm;
+  while ((sm = scriptRegex.exec(source)) !== null) {
+    const normalizedScript = collapseSimpleStringConcat(unescapeJsonUrl(sm[1]));
+
+    // Explicit JS redirect assignments / calls
+    const jsRedirectPatterns = [
+      /(?:window|self|top|parent|document)\.location(?:\.href)?\s*=\s*(['"])([^'"]+)\1/gi,
+      /(?:window\.|self\.|top\.)?location\.(?:replace|assign)\s*\(\s*(['"])([^'"]+)\1\s*\)/gi,
+      /\blocation\.href\s*=\s*(['"])([^'"]+)\1/gi,
+    ];
+    for (let i = 0; i < jsRedirectPatterns.length; i++) {
+      const rx = jsRedirectPatterns[i];
+      let rm;
+      while ((rm = rx.exec(normalizedScript)) !== null) {
+        const abs = addCandidate(rm[2], true);
+        if (abs && !explicitSeen.has(abs)) {
+          explicitSeen.add(abs);
+          explicitRedirects.push(abs);
+        }
+      }
+    }
+
+    // Collect URL literals on short dispatch/line-selector pages (e.g. var urls = ['https://a.com', 'https://b.com'])
+    if (isShortSplash) {
+      const urlLitRegex = /(['"])(https?:\/\/[^'"\s<>()]+)\1/gi;
+      let um;
+      while ((um = urlLitRegex.exec(normalizedScript)) !== null) {
+        addCandidate(um[2], false);
+      }
+    }
+  }
+
+  // Only auto-follow JS redirect when page is a short interstitial AND there is a single unambiguous target
+  if (isShortSplash && explicitRedirects.length === 1 && candidates.length === 1) {
+    return {
+      autoUrl: explicitRedirects[0],
+      candidates: [explicitRedirects[0]],
+      reason: 'js-redirect',
+    };
+  }
+
+  // On short splash pages with multiple candidate URLs, also gather external <a> links as dispatch lines
+  if (isShortSplash) {
+    const bodyWithoutScripts = source
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ');
+    const aRegex = /<a\b[^>]*\bhref\s*=\s*(["'])(https?:\/\/[^"']+)\1[^>]*>/gi;
+    let am;
+    while ((am = aRegex.exec(bodyWithoutScripts)) !== null && candidates.length < 16) {
+      addCandidate(am[2], false);
+    }
+  }
+
+  // If explicit redirect exists on a short splash page even with backup links listed in comments/scripts
+  if (isShortSplash && explicitRedirects.length === 1 && explicitRedirects[0]) {
+    return {
+      autoUrl: explicitRedirects[0],
+      candidates: candidates.length > 0 ? candidates : explicitRedirects,
+      reason: 'js-redirect',
+    };
+  }
+
+  return {
+    autoUrl: null,
+    candidates: candidates.slice(0, 16),
+    reason: candidates.length > 0 ? 'multi-line-dispatch' : null,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Server-Side Redirect & Interstitial Follower (ZERO redirects to client)    */
 /* -------------------------------------------------------------------------- */
 
 function getSetCookiesArray(headers) {
@@ -339,14 +550,26 @@ function mergeCookieHeader(existingCookieHeader, setCookies) {
   return pairs.join('; ');
 }
 
-export async function fetchFollowingRedirects(startUrl, init, cfg, allowPublicExternal = true, fetchImpl = fetch) {
+export async function fetchFollowingRedirects(
+  startUrl,
+  init,
+  cfg,
+  allowPublicExternal = true,
+  fetchImpl = fetch,
+  followOptions = {}
+) {
+  const followHtmlInterstitials = Boolean(
+    followOptions && followOptions.followHtmlInterstitials !== false
+  );
   let currentUrl = String(startUrl);
   let method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
   const baseHeaders = new Headers(init && init.headers ? init.headers : undefined);
   let body = init && init.body !== undefined ? init.body : undefined;
   const collectedSetCookies = [];
+  const visited = new Set();
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    visited.add(currentUrl);
     const reqInit = {
       method,
       headers: baseHeaders,
@@ -362,6 +585,13 @@ export async function fetchFollowingRedirects(startUrl, init, cfg, allowPublicEx
       collectedSetCookies.push(hopCookies[i]);
     }
 
+    // Carry cookies from hop to next request
+    if (hopCookies.length > 0) {
+      const merged = mergeCookieHeader(baseHeaders.get('cookie') || '', hopCookies);
+      if (merged) baseHeaders.set('cookie', merged);
+    }
+
+    // 1. Standard HTTP 3xx redirect
     const loc = res.headers.get('location');
     if (res.status >= 300 && res.status < 400 && loc) {
       if (hop === MAX_REDIRECTS) {
@@ -371,6 +601,7 @@ export async function fetchFollowingRedirects(startUrl, init, cfg, allowPublicEx
           error: '源站重定向次数超过上限（' + MAX_REDIRECTS + ' 次）',
           finalUrl: currentUrl,
           setCookies: collectedSetCookies,
+          candidateOrigins: [],
         };
       }
 
@@ -384,6 +615,18 @@ export async function fetchFollowingRedirects(startUrl, init, cfg, allowPublicEx
           error: '源站返回了无效的重定向地址',
           finalUrl: currentUrl,
           setCookies: collectedSetCookies,
+          candidateOrigins: [],
+        };
+      }
+
+      if (visited.has(nextUrl)) {
+        return {
+          ok: false,
+          status: 502,
+          error: '检测到重定向死循环：' + nextUrl,
+          finalUrl: currentUrl,
+          setCookies: collectedSetCookies,
+          candidateOrigins: [],
         };
       }
 
@@ -395,21 +638,15 @@ export async function fetchFollowingRedirects(startUrl, init, cfg, allowPublicEx
           error: '重定向目标被拦截：' + nextCheck.error,
           finalUrl: currentUrl,
           setCookies: collectedSetCookies,
+          candidateOrigins: [],
         };
       }
 
-      // Carry cookies from redirect hop to next upstream request
-      if (hopCookies.length > 0) {
-        const merged = mergeCookieHeader(baseHeaders.get('cookie') || '', hopCookies);
-        if (merged) baseHeaders.set('cookie', merged);
-      }
-
-      // Update host/referer/origin on cross-host hop
       const parsedNext = nextCheck.url;
       baseHeaders.set('host', parsedNext.host);
       baseHeaders.set('referer', currentUrl);
+      baseHeaders.set('origin', parsedNext.origin);
 
-      // RFC method semantics for redirects
       if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
         method = 'GET';
         body = undefined;
@@ -421,11 +658,41 @@ export async function fetchFollowingRedirects(startUrl, init, cfg, allowPublicEx
       continue;
     }
 
+    // 2. HTML interstitial / dispatch page check (<meta refresh> or short JS redirect)
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (followHtmlInterstitials && method === 'GET' && res.status === 200 && ct.includes('text/html')) {
+      const htmlText = await res.text();
+      const detected = detectInterstitialRedirect(htmlText, currentUrl);
+
+      if (detected.autoUrl && hop < MAX_REDIRECTS && !visited.has(detected.autoUrl)) {
+        const nextCheck = validateTargetUrl(detected.autoUrl, cfg.targetOrigin, allowPublicExternal);
+        if (nextCheck.ok) {
+          const parsedNext = nextCheck.url;
+          baseHeaders.set('host', parsedNext.host);
+          baseHeaders.set('referer', currentUrl);
+          baseHeaders.set('origin', parsedNext.origin);
+          currentUrl = parsedNext.toString();
+          continue;
+        }
+      }
+
+      return {
+        ok: true,
+        response: res,
+        bodyText: htmlText,
+        finalUrl: currentUrl,
+        setCookies: collectedSetCookies,
+        candidateOrigins: detected.candidates || [],
+      };
+    }
+
     return {
       ok: true,
       response: res,
+      bodyText: null,
       finalUrl: currentUrl,
       setCookies: collectedSetCookies,
+      candidateOrigins: [],
     };
   }
 
@@ -435,6 +702,7 @@ export async function fetchFollowingRedirects(startUrl, init, cfg, allowPublicEx
     error: '源站请求失败',
     finalUrl: currentUrl,
     setCookies: collectedSetCookies,
+    candidateOrigins: [],
   };
 }
 
@@ -522,18 +790,20 @@ async function handleRequest(request, env) {
   const isHttps = reqUrl.protocol === 'https:';
   const cookies = parseCookies(request.headers.get('cookie'));
 
-  // 1. Health endpoint (always accessible, no login required)
+  // 1. Health endpoint (unauthenticated)
   if (pathname === '/__healthz') {
     return jsonResponse({
       ok: true,
       target: cfg.targetOrigin,
+      activeOrigin: resolveActiveOrigin(cookies, cfg),
       mode: cfg.defaultMode,
       authEnabled: Boolean(cfg.accessPassword),
       redirectsDisabled: true,
+      dynamicOriginsEnabled: true,
     });
   }
 
-  // 2. Logout (NO redirect: directly render login or home page with cleared cookie)
+  // 2. Logout (NO redirect)
   if (pathname === '/__logout__') {
     const clearCookie = buildCookieString(AUTH_COOKIE_NAME, '', 0, isHttps, true);
     if (cfg.accessPassword) {
@@ -543,7 +813,7 @@ async function handleRequest(request, env) {
     return appendSetCookies(homeRes, [clearCookie]);
   }
 
-  // 3. Login route (NO redirect: on POST success, render target page directly as 200 OK with Set-Cookie)
+  // 3. Login route (NO redirect: returns 200 OK target page directly with Set-Cookie)
   if (pathname === '/__login__') {
     const nextPath = sanitizeLocalNext(reqUrl.searchParams.get('next'));
     if (!cfg.accessPassword) {
@@ -577,7 +847,7 @@ async function handleRequest(request, env) {
     return htmlResponse(renderLoginPage(nextPath, ''), 200);
   }
 
-  // 4. Enforce password gate on all other routes (NO redirect: render login page directly)
+  // 4. Enforce password gate (NO redirect)
   if (cfg.accessPassword) {
     const token = cookies[AUTH_COOKIE_NAME];
     const ok = await verifyAuthToken(token, cfg.accessPassword);
@@ -593,8 +863,74 @@ async function handleRequest(request, env) {
 async function serveAuthenticatedRoute(request, reqUrl, cfg, cookies) {
   const pathname = reqUrl.pathname;
   const isHttps = reqUrl.protocol === 'https:';
+  const activeOrigin = resolveActiveOrigin(cookies, cfg);
 
-  // 5. Mode switchers (NO redirect: set cookie and return 200 OK HTML directly)
+  // 5. Dynamic origin switcher / manager (NO redirect: returns 200 OK directly)
+  if (pathname === '/__origin__') {
+    if (reqUrl.searchParams.get('reset') === '1') {
+      const clearOrigin = buildCookieString(ORIGIN_COOKIE_NAME, '', 0, isHttps, false);
+      const cleanCookies = Object.assign({}, cookies);
+      delete cleanCookies[ORIGIN_COOKIE_NAME];
+      const homeRes = await renderDefaultViewForPath(request, new URL('/', reqUrl.origin), cfg, cleanCookies);
+      return appendSetCookies(homeRes, [clearOrigin]);
+    }
+
+    let rawInput = reqUrl.searchParams.get('url') || '';
+    let desiredMode = reqUrl.searchParams.get('mode') || '';
+    if (request.method === 'POST') {
+      const ct = request.headers.get('content-type') || '';
+      if (ct.includes('application/x-www-form-urlencoded') || ct.includes('multipart/form-data')) {
+        const fd = await request.formData();
+        rawInput = String(fd.get('url') || '').trim();
+        desiredMode = String(fd.get('mode') || '').trim();
+      } else {
+        const body = await request.text();
+        const params = new URLSearchParams(body);
+        rawInput = String(params.get('url') || '').trim();
+        desiredMode = String(params.get('mode') || '').trim();
+      }
+    }
+
+    if (rawInput) {
+      const normalizedInput = /^https?:\/\//i.test(rawInput) ? rawInput : 'https://' + rawInput;
+      const check = validateTargetUrl(normalizedInput, cfg.targetOrigin, true);
+      if (!check.ok) {
+        return htmlResponse(renderOriginManagerPage(activeOrigin, cfg.targetOrigin, check.error, Boolean(cfg.accessPassword)), 400);
+      }
+      const newOriginCookie = buildCookieString(ORIGIN_COOKIE_NAME, check.url.origin, AUTH_TTL_SECONDS, isHttps, false);
+      const setCookies = [newOriginCookie];
+      if (desiredMode === 'reader' || desiredMode === 'proxy') {
+        setCookies.push(buildCookieString(MODE_COOKIE_NAME, desiredMode, AUTH_TTL_SECONDS, isHttps, false));
+      }
+
+      if (desiredMode === 'reader' || (!desiredMode && cookies[MODE_COOKIE_NAME] === 'reader')) {
+        const readerUrl = new URL('/__reader__', reqUrl.origin);
+        readerUrl.searchParams.set('url', check.url.toString());
+        const res = await handleReaderMode(request, readerUrl, cfg, cookies);
+        return appendSetCookies(res, setCookies);
+      }
+
+      const res = await handleReverseProxy(request, reqUrl, cfg, cookies, check.url.toString());
+      return appendSetCookies(res, setCookies);
+    }
+
+    return htmlResponse(renderOriginManagerPage(activeOrigin, cfg.targetOrigin, '', Boolean(cfg.accessPassword)), 200);
+  }
+
+  // 6. Direct jump-to-URL in Proxy Mode (NO redirect: sets dp_origin cookie & returns 200 OK)
+  if (pathname === '/__go__') {
+    const rawUrl = reqUrl.searchParams.get('url') || activeOrigin + '/';
+    const check = validateTargetUrl(rawUrl, activeOrigin, true);
+    if (!check.ok) {
+      return htmlResponse(renderErrorPage('线路地址被拦截', check.error, '/__origin__'), 403);
+    }
+    const modeCookie = buildCookieString(MODE_COOKIE_NAME, 'proxy', AUTH_TTL_SECONDS, isHttps, false);
+    const originCookie = buildCookieString(ORIGIN_COOKIE_NAME, check.url.origin, AUTH_TTL_SECONDS, isHttps, false);
+    const res = await handleReverseProxy(request, reqUrl, cfg, cookies, check.url.toString());
+    return appendSetCookies(res, [modeCookie, originCookie]);
+  }
+
+  // 7. Mode switchers (NO redirect)
   if (pathname === '/__mode__/reader' || pathname === '/__mode__/proxy') {
     const targetMode = pathname.endsWith('/reader') ? 'reader' : 'proxy';
     const modeCookie = buildCookieString(MODE_COOKIE_NAME, targetMode, AUTH_TTL_SECONDS, isHttps, false);
@@ -603,37 +939,34 @@ async function serveAuthenticatedRoute(request, reqUrl, cfg, cookies) {
     if (targetMode === 'reader') {
       const readerUrl = new URL('/__reader__', reqUrl.origin);
       if (rawDest) readerUrl.searchParams.set('url', rawDest);
-      const res = await handleReaderMode(request, readerUrl, cfg);
+      const res = await handleReaderMode(request, readerUrl, cfg, cookies);
       return appendSetCookies(res, [modeCookie]);
     }
 
-    let proxyPath = '/';
+    let targetUrlStr = activeOrigin + '/';
+    const extraCookies = [modeCookie];
     if (rawDest) {
-      const v = validateTargetUrl(rawDest, cfg.targetOrigin, false);
+      const v = validateTargetUrl(rawDest, activeOrigin, true);
       if (v.ok) {
-        proxyPath = v.url.pathname + v.url.search;
+        targetUrlStr = v.url.toString();
+        extraCookies.push(buildCookieString(ORIGIN_COOKIE_NAME, v.url.origin, AUTH_TTL_SECONDS, isHttps, false));
       }
     }
-    const proxyUrl = new URL(proxyPath, reqUrl.origin);
-    const res = await handleReverseProxy(
-      new Request(proxyUrl.toString(), { method: 'GET', headers: request.headers }),
-      proxyUrl,
-      cfg
-    );
-    return appendSetCookies(res, [modeCookie]);
+    const res = await handleReverseProxy(request, reqUrl, cfg, cookies, targetUrlStr);
+    return appendSetCookies(res, extraCookies);
   }
 
-  // 6. Stream / Media / Asset Proxy
+  // 8. Stream / Media / Asset Proxy
   if (pathname === '/__stream__') {
-    return handleStreamProxy(request, reqUrl, cfg);
+    return handleStreamProxy(request, reqUrl, cfg, activeOrigin);
   }
 
-  // 7. Reader Mode
+  // 9. Reader Mode
   if (pathname === '/__reader__') {
-    return handleReaderMode(request, reqUrl, cfg);
+    return handleReaderMode(request, reqUrl, cfg, cookies);
   }
 
-  // 8. Query-param mode shortcut (NO redirect: render directly with Set-Cookie)
+  // 10. Query-param mode shortcut (NO redirect)
   const forcedMode = reqUrl.searchParams.get('__mode') || reqUrl.searchParams.get('mode');
   if (forcedMode === 'reader' || forcedMode === 'proxy') {
     const cleanParams = new URLSearchParams(reqUrl.search);
@@ -645,26 +978,22 @@ async function serveAuthenticatedRoute(request, reqUrl, cfg, cookies) {
 
     if (forcedMode === 'reader') {
       const readerUrl = new URL('/__reader__', reqUrl.origin);
-      readerUrl.searchParams.set('url', cfg.targetOrigin + cleanPath);
-      const res = await handleReaderMode(request, readerUrl, cfg);
+      readerUrl.searchParams.set('url', activeOrigin + cleanPath);
+      const res = await handleReaderMode(request, readerUrl, cfg, cookies);
       return appendSetCookies(res, [modeCookie]);
     }
 
-    const proxyUrl = new URL(cleanPath, reqUrl.origin);
-    const res = await handleReverseProxy(
-      new Request(proxyUrl.toString(), { method: 'GET', headers: request.headers }),
-      proxyUrl,
-      cfg
-    );
+    const res = await handleReverseProxy(request, reqUrl, cfg, cookies, activeOrigin + cleanPath);
     return appendSetCookies(res, [modeCookie]);
   }
 
-  // 9. Normal request: render Reader or Proxy directly (NO redirect)
+  // 11. Normal request
   return renderDefaultViewForPath(request, reqUrl, cfg, cookies);
 }
 
 async function renderDefaultViewForPath(request, reqUrl, cfg, cookies) {
   const pathname = reqUrl.pathname;
+  const activeOrigin = resolveActiveOrigin(cookies, cfg);
   const userMode = cookies ? cookies[MODE_COOKIE_NAME] : '';
   const effectiveMode =
     userMode === 'proxy' || userMode === 'reader'
@@ -683,11 +1012,11 @@ async function renderDefaultViewForPath(request, reqUrl, cfg, cookies) {
 
   if (effectiveMode === 'reader' && isLikelyHtmlNav) {
     const readerUrl = new URL('/__reader__', reqUrl.origin);
-    readerUrl.searchParams.set('url', cfg.targetOrigin + pathname + reqUrl.search);
-    return handleReaderMode(request, readerUrl, cfg);
+    readerUrl.searchParams.set('url', activeOrigin + pathname + reqUrl.search);
+    return handleReaderMode(request, readerUrl, cfg, cookies);
   }
 
-  return handleReverseProxy(request, reqUrl, cfg);
+  return handleReverseProxy(request, reqUrl, cfg, cookies, null);
 }
 
 function sanitizeLocalNext(next) {
@@ -726,7 +1055,13 @@ function buildUpstreamRequestHeaders(request, upstreamUrl) {
     const kept = rawCookie
       .split(';')
       .map((s) => s.trim())
-      .filter((s) => s && !s.startsWith(AUTH_COOKIE_NAME + '=') && !s.startsWith(MODE_COOKIE_NAME + '='));
+      .filter(
+        (s) =>
+          s &&
+          !s.startsWith(AUTH_COOKIE_NAME + '=') &&
+          !s.startsWith(MODE_COOKIE_NAME + '=') &&
+          !s.startsWith(ORIGIN_COOKIE_NAME + '=')
+      );
     if (kept.length > 0) {
       out.set('cookie', kept.join('; '));
     }
@@ -770,7 +1105,6 @@ function copyAndSanitizeResponseHeaders(upstreamHeaders, extraSetCookies, isWork
     }
   }
 
-  // Guarantee zero redirect headers ever leave the Worker
   headers.delete('location');
   headers.delete('refresh');
   return headers;
@@ -795,11 +1129,12 @@ function rewriteSetCookie(cookieStr, isWorkerHttps) {
   return out.join('; ');
 }
 
-async function handleReverseProxy(request, reqUrl, cfg) {
-  const upstreamUrl = new URL(reqUrl.pathname + reqUrl.search, cfg.targetOrigin);
-  const check = validateTargetUrl(upstreamUrl.toString(), cfg.targetOrigin, false);
+async function handleReverseProxy(request, reqUrl, cfg, cookies, overrideTargetUrl = null) {
+  const activeOrigin = resolveActiveOrigin(cookies, cfg);
+  const rawUpstream = overrideTargetUrl || new URL(reqUrl.pathname + reqUrl.search, activeOrigin).toString();
+  const check = validateTargetUrl(rawUpstream, activeOrigin, true);
   if (!check.ok) {
-    return htmlResponse(renderErrorPage('请求被拦截', check.error, '/'), 403);
+    return htmlResponse(renderErrorPage('请求被拦截', check.error, '/__origin__'), 403);
   }
 
   const upstreamHeaders = buildUpstreamRequestHeaders(request, check.url);
@@ -811,38 +1146,48 @@ async function handleReverseProxy(request, reqUrl, cfg) {
     init.body = request.body;
   }
 
-  // Follow ALL upstream redirects server-side (allow public external hops after SSRF guard)
-  const result = await fetchFollowingRedirects(check.url.toString(), init, cfg, true);
+  const result = await fetchFollowingRedirects(check.url.toString(), init, cfg, true, fetch, {
+    followHtmlInterstitials: request.method === 'GET',
+  });
   if (!result.ok) {
-    return htmlResponse(renderErrorPage('上游请求失败', result.error, '/'), result.status || 502);
+    return htmlResponse(renderErrorPage('上游请求失败', result.error, '/__origin__'), result.status || 502);
   }
 
   const upstreamRes = result.response;
   const finalUrl = result.finalUrl;
+  const finalOrigin = new URL(finalUrl).origin;
   const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
   const isHttps = reqUrl.protocol === 'https:';
-
-  // Normalize any unexpected status code out of 3xx range (defensive double guarantee)
   const safeStatus = upstreamRes.status >= 300 && upstreamRes.status < 400 ? 200 : upstreamRes.status;
 
-  // HTML rewriting + ES5 shim + TV toolbar
+  // Remember newly assigned origin automatically if it changed during redirect/interstitial
+  const extraCookies = [];
+  if (finalOrigin !== activeOrigin && (contentType.includes('text/html') || overrideTargetUrl)) {
+    extraCookies.push(buildCookieString(ORIGIN_COOKIE_NAME, finalOrigin, AUTH_TTL_SECONDS, isHttps, false));
+  }
+
+  // HTML rewriting + ES5 shim + TV toolbar + candidate dispatch banner
   if (contentType.includes('text/html')) {
-    const rawHtml = await upstreamRes.text();
-    const rewrittenHtml = rewriteHtml(rawHtml, finalUrl, cfg.targetOrigin, reqUrl.origin, {
+    const rawHtml = result.bodyText !== null ? result.bodyText : await upstreamRes.text();
+    const rewrittenHtml = rewriteHtml(rawHtml, finalUrl, finalOrigin, reqUrl.origin, {
       injectShim: true,
       injectToolbar: true,
       authEnabled: Boolean(cfg.accessPassword),
+      defaultOrigin: cfg.targetOrigin,
+      candidateOrigins: result.candidateOrigins || [],
+      extraAllowedOrigins: [cfg.targetOrigin, activeOrigin, finalOrigin],
     });
     const resHeaders = copyAndSanitizeResponseHeaders(upstreamRes.headers, result.setCookies, isHttps, true);
     resHeaders.set('content-type', 'text/html; charset=utf-8');
     resHeaders.set('cache-control', 'no-store');
-    return new Response(rewrittenHtml, { status: safeStatus, headers: resHeaders });
+    const resp = new Response(rewrittenHtml, { status: safeStatus, headers: resHeaders });
+    return appendSetCookies(resp, extraCookies);
   }
 
   // CSS rewriting
   if (contentType.includes('text/css')) {
     const rawCss = await upstreamRes.text();
-    const rewrittenCss = rewriteCss(rawCss, finalUrl, cfg.targetOrigin, reqUrl.origin);
+    const rewrittenCss = rewriteCss(rawCss, finalUrl, finalOrigin, reqUrl.origin, [cfg.targetOrigin, activeOrigin, finalOrigin]);
     const resHeaders = copyAndSanitizeResponseHeaders(upstreamRes.headers, result.setCookies, isHttps, true);
     resHeaders.set('content-type', 'text/css; charset=utf-8');
     return new Response(rewrittenCss, { status: safeStatus, headers: resHeaders });
@@ -867,17 +1212,18 @@ async function handleReverseProxy(request, reqUrl, cfg) {
 /* Stream / Media Proxy (/__stream__?url=...)                                 */
 /* -------------------------------------------------------------------------- */
 
-async function handleStreamProxy(request, reqUrl, cfg) {
+async function handleStreamProxy(request, reqUrl, cfg, activeOrigin) {
   const rawUrl = reqUrl.searchParams.get('url');
   if (!rawUrl) {
     return jsonResponse({ ok: false, error: 'Missing url parameter' }, 400);
   }
 
-  const check = validateTargetUrl(rawUrl, cfg.targetOrigin, true);
+  const check = validateTargetUrl(rawUrl, activeOrigin || cfg.targetOrigin, true);
   if (!check.ok) {
     return jsonResponse({ ok: false, error: check.error }, 403);
   }
 
+  const refOrigin = activeOrigin || cfg.targetOrigin;
   const outHeaders = new Headers();
   const rangeHeader = request.headers.get('range');
   if (rangeHeader) outHeaders.set('range', rangeHeader);
@@ -888,14 +1234,16 @@ async function handleStreamProxy(request, reqUrl, cfg) {
     'user-agent',
     ua || 'Mozilla/5.0 (Linux; Android 6.0; MiTV4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/50.0.2661.89 Safari/537.36'
   );
-  outHeaders.set('referer', cfg.targetOrigin + '/');
-  outHeaders.set('origin', cfg.targetOrigin);
+  outHeaders.set('referer', refOrigin + '/');
+  outHeaders.set('origin', refOrigin);
 
   const result = await fetchFollowingRedirects(
     check.url.toString(),
     { method: request.method === 'HEAD' ? 'HEAD' : 'GET', headers: outHeaders },
     cfg,
-    true
+    true,
+    fetch,
+    { followHtmlInterstitials: false }
   );
 
   if (!result.ok) {
@@ -982,7 +1330,7 @@ export function rewriteM3u8(playlistText, baseUrl) {
 /* URL / HTML / CSS Rewriting                                                 */
 /* -------------------------------------------------------------------------- */
 
-export function rewriteTargetUrl(rawUrl, baseUrl, targetOrigin, workerOrigin = '') {
+export function rewriteTargetUrl(rawUrl, baseUrl, targetOrigin, workerOrigin = '', extraAllowedOrigins = []) {
   if (!rawUrl) return rawUrl;
   const trimmed = String(rawUrl).trim();
   if (
@@ -1016,33 +1364,42 @@ export function rewriteTargetUrl(rawUrl, baseUrl, targetOrigin, workerOrigin = '
     return rawUrl;
   }
 
-  if (isSameSiteOrSubdomain(resolved.hostname, targetBase.hostname)) {
-    const path = resolved.pathname + resolved.search + resolved.hash;
-    return workerOrigin ? workerOrigin + path : path;
+  const originsToMatch = [targetOrigin].concat(extraAllowedOrigins || []);
+  for (let i = 0; i < originsToMatch.length; i++) {
+    try {
+      const baseHost = new URL(originsToMatch[i]).hostname;
+      if (isSameSiteOrSubdomain(resolved.hostname, baseHost)) {
+        const path = resolved.pathname + resolved.search + resolved.hash;
+        return workerOrigin ? workerOrigin + path : path;
+      }
+    } catch {
+      // ignore invalid origin
+    }
   }
 
   return rawUrl;
 }
 
-export function rewriteCss(cssText, baseUrl, targetOrigin, workerOrigin = '') {
+export function rewriteCss(cssText, baseUrl, targetOrigin, workerOrigin = '', extraAllowedOrigins = []) {
   if (!cssText) return cssText;
   return String(cssText).replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, quote, rawUrl) => {
-    const rewritten = rewriteTargetUrl(rawUrl, baseUrl, targetOrigin, workerOrigin);
+    const rewritten = rewriteTargetUrl(rawUrl, baseUrl, targetOrigin, workerOrigin, extraAllowedOrigins);
     return 'url(' + quote + rewritten + quote + ')';
   });
 }
 
 export function rewriteHtml(html, baseUrl, targetOrigin, workerOrigin = '', options = {}) {
   let out = String(html || '');
+  const extraOrigins = options.extraAllowedOrigins || [];
 
-  // Strip <meta http-equiv="refresh" ...> so upstream pages can never trigger client-side auto-redirects
+  // Strip <meta http-equiv="refresh" ...> so client-side auto-redirects never fire
   out = out.replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '');
 
   // Rewrite href, src, action, data-src, poster attributes
   out = out.replace(
     /(\b(?:href|src|action|data-src|poster)\s*=\s*)(["'])([^"']*)\2/gi,
     (match, prefix, quote, val) => {
-      const rewritten = rewriteTargetUrl(val, baseUrl, targetOrigin, workerOrigin);
+      const rewritten = rewriteTargetUrl(val, baseUrl, targetOrigin, workerOrigin, extraOrigins);
       return prefix + quote + rewritten + quote;
     }
   );
@@ -1053,7 +1410,7 @@ export function rewriteHtml(html, baseUrl, targetOrigin, workerOrigin = '', opti
       const trimmed = entry.trim();
       if (!trimmed) return trimmed;
       const parts = trimmed.split(/\s+/);
-      parts[0] = rewriteTargetUrl(parts[0], baseUrl, targetOrigin, workerOrigin);
+      parts[0] = rewriteTargetUrl(parts[0], baseUrl, targetOrigin, workerOrigin, extraOrigins);
       return parts.join(' ');
     });
     return prefix + quote + entries.join(', ') + quote;
@@ -1061,13 +1418,13 @@ export function rewriteHtml(html, baseUrl, targetOrigin, workerOrigin = '', opti
 
   // Rewrite inline style url(...)
   out = out.replace(/(\bstyle\s*=\s*)(["'])([^"']*)\2/gi, (match, prefix, quote, val) => {
-    const rewritten = rewriteCss(val, baseUrl, targetOrigin, workerOrigin);
+    const rewritten = rewriteCss(val, baseUrl, targetOrigin, workerOrigin, extraOrigins);
     return prefix + quote + rewritten + quote;
   });
 
   // Rewrite <style> block url(...)
   out = out.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (match, open, body, close) => {
-    return open + rewriteCss(body, baseUrl, targetOrigin, workerOrigin) + close;
+    return open + rewriteCss(body, baseUrl, targetOrigin, workerOrigin, extraOrigins) + close;
   });
 
   // Force target="_blank" / "_new" / "_top" / "_parent" to same window
@@ -1083,12 +1440,14 @@ export function rewriteHtml(html, baseUrl, targetOrigin, workerOrigin = '', opti
     }
   }
 
-  // Inject pure ES5 / CSS2 floating TV toolbar
+  // Inject pure ES5 / CSS2 floating TV toolbar (+ optional multi-line dispatch banner)
   if (options.injectToolbar) {
     const toolbar = buildToolbarHtml({
       currentUpstreamUrl: baseUrl || targetOrigin,
       mode: 'proxy',
       authEnabled: Boolean(options.authEnabled),
+      defaultOrigin: options.defaultOrigin || targetOrigin,
+      candidateOrigins: options.candidateOrigins || [],
     });
     if (/<body\b[^>]*>/i.test(out)) {
       out = out.replace(/<body\b[^>]*>/i, (tag) => tag + '\n' + toolbar);
@@ -1314,6 +1673,7 @@ export function buildToolbarHtml(opts) {
   const mode = opts && opts.mode === 'reader' ? 'reader' : 'proxy';
   const currentUrl = opts && opts.currentUpstreamUrl ? String(opts.currentUpstreamUrl) : '';
   const authEnabled = Boolean(opts && opts.authEnabled);
+  const candidates = opts && Array.isArray(opts.candidateOrigins) ? opts.candidateOrigins : [];
   const encUrl = encodeURIComponent(currentUrl);
 
   const switchHref =
@@ -1326,22 +1686,40 @@ export function buildToolbarHtml(opts) {
     ? '<a href="/__logout__" class="dp-tb-btn">退出</a>'
     : '';
 
+  let bannerHtml = '';
+  if (mode === 'proxy' && candidates.length > 0) {
+    const lineLinks = [];
+    for (let i = 0; i < candidates.length && i < 8; i++) {
+      const cUrl = candidates[i];
+      lineLinks.push(
+        '<a href="/__go__?url=' + escapeHtml(encodeURIComponent(cUrl)) + '" class="dp-tb-line">线路 ' + (i + 1) + '（代理）</a>' +
+        '<a href="/__reader__?url=' + escapeHtml(encodeURIComponent(cUrl)) + '" class="dp-tb-line-r">线路 ' + (i + 1) + '（阅读）</a>'
+      );
+    }
+    bannerHtml =
+      '<div id="dp-tv-dispatch">检测到分配线路：' + lineLinks.join(' ') + '</div>';
+  }
+
   return [
     '<style type="text/css">',
     '#dp-tv-toolbar{position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#111827;border-bottom:2px solid #f59e0b;padding:8px 10px;text-align:left;font-family:sans-serif;font-size:15px;line-height:1.2;}',
     '#dp-tv-toolbar a,#dp-tv-toolbar button{display:inline-block;margin:0 8px 0 0;padding:10px 14px;background:#1f2937;color:#ffffff;text-decoration:none;border:2px solid #374151;font-size:15px;font-weight:bold;cursor:pointer;vertical-align:middle;}',
     '#dp-tv-toolbar a:focus,#dp-tv-toolbar button:focus,#dp-tv-toolbar a:hover,#dp-tv-toolbar button:hover{background:#f59e0b;color:#111827;border-color:#fde68a;outline:none;}',
     '#dp-tv-toolbar .dp-tb-accent{background:#b45309;border-color:#f59e0b;color:#ffffff;}',
+    '#dp-tv-dispatch{background:#1e3a8a;color:#ffffff;padding:10px 12px;border-bottom:2px solid #60a5fa;font-family:sans-serif;font-size:15px;margin-top:58px;}',
+    '#dp-tv-dispatch a{display:inline-block;margin:4px 6px 4px 0;padding:8px 12px;background:#111827;color:#fde68a;text-decoration:none;border:2px solid #f59e0b;font-weight:bold;}',
+    '#dp-tv-dispatch a.dp-tb-line-r{background:#065f46;color:#ffffff;border-color:#34d399;}',
     '#dp-tv-spacer{height:58px;}',
     '</style>',
     '<div id="dp-tv-toolbar">',
     '<a href="/">首页</a>',
     '<button type="button" onclick="window.history.back();">返回上一页</button>',
     '<button type="button" onclick="window.location.reload();">刷新</button>',
+    '<a href="/__origin__" class="dp-tb-btn">换线路</a>',
     '<a href="' + escapeHtml(switchHref) + '" class="dp-tb-accent">' + escapeHtml(switchLabel) + '</a>',
     logoutBtn,
     '</div>',
-    '<div id="dp-tv-spacer"></div>',
+    bannerHtml || '<div id="dp-tv-spacer"></div>',
   ].join('\n');
 }
 
@@ -1349,7 +1727,7 @@ export function buildToolbarHtml(opts) {
 /* Reader Mode (/__reader__?url=...)                                          */
 /* -------------------------------------------------------------------------- */
 
-export function extractReaderData(html, pageUrl, targetOrigin) {
+export function extractReaderData(html, pageUrl, targetOrigin, candidateOrigins = []) {
   const source = String(html || '');
 
   let title = '';
@@ -1475,9 +1853,16 @@ export function extractReaderData(html, pageUrl, targetOrigin) {
     .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
     .replace(/<!--[\s\S]*?-->/g, ' ');
 
+  // Allow links belonging to active assigned pageUrl host OR default targetOrigin host
   const linkSeen = new Set();
   const links = [];
-  const baseHost = new URL(targetOrigin).hostname;
+  const pageHost = (() => {
+    try { return new URL(pageUrl).hostname; } catch { return ''; }
+  })();
+  const defaultHost = (() => {
+    try { return new URL(targetOrigin).hostname; } catch { return ''; }
+  })();
+
   const aRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
   while ((m = aRegex.exec(cleanedBody)) !== null && links.length < 120) {
     const attrs = m[1];
@@ -1506,7 +1891,10 @@ export function extractReaderData(html, pageUrl, targetOrigin) {
     } catch {
       continue;
     }
-    if (!isSameSiteOrSubdomain(parsed.hostname, baseHost)) continue;
+    const matchesAllowed =
+      (pageHost && isSameSiteOrSubdomain(parsed.hostname, pageHost)) ||
+      (defaultHost && isSameSiteOrSubdomain(parsed.hostname, defaultHost));
+    if (!matchesAllowed) continue;
     if (linkSeen.has(abs)) continue;
 
     let label = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
@@ -1542,6 +1930,7 @@ export function extractReaderData(html, pageUrl, targetOrigin) {
     images,
     links,
     paragraphs,
+    candidateOrigins: Array.isArray(candidateOrigins) ? candidateOrigins : [],
   };
 }
 
@@ -1555,15 +1944,16 @@ function matchMetaContent(html, nameOrProp) {
   return m2 ? m2[1] : '';
 }
 
-async function handleReaderMode(request, reqUrl, cfg) {
-  const rawBaseUrl = reqUrl.searchParams.get('url') || cfg.targetOrigin + '/';
+async function handleReaderMode(request, reqUrl, cfg, cookies) {
+  const activeOrigin = resolveActiveOrigin(cookies, cfg);
+  const rawBaseUrl = reqUrl.searchParams.get('url') || activeOrigin + '/';
   const searchField = reqUrl.searchParams.get('__search_field');
   const searchQuery = searchField ? reqUrl.searchParams.get(searchField) : null;
 
   let fetchUrlStr = rawBaseUrl;
   if (searchField && searchQuery !== null) {
     try {
-      const sUrl = new URL(rawBaseUrl, cfg.targetOrigin);
+      const sUrl = new URL(rawBaseUrl, activeOrigin);
       sUrl.searchParams.set(searchField, searchQuery);
       fetchUrlStr = sUrl.toString();
     } catch {
@@ -1571,9 +1961,10 @@ async function handleReaderMode(request, reqUrl, cfg) {
     }
   }
 
-  const check = validateTargetUrl(fetchUrlStr, cfg.targetOrigin, false);
+  // Allow any public HTTP(S) origin assigned by dispatch page (SSRF protected)
+  const check = validateTargetUrl(fetchUrlStr, activeOrigin, true);
   if (!check.ok) {
-    return htmlResponse(renderErrorPage('精简阅读模式地址被拦截', check.error, '/__reader__'), 403);
+    return htmlResponse(renderErrorPage('精简阅读模式地址被拦截', check.error, '/__origin__'), 403);
   }
 
   const result = await fetchFollowingRedirects(
@@ -1584,25 +1975,35 @@ async function handleReaderMode(request, reqUrl, cfg) {
         'user-agent': 'Mozilla/5.0 (Linux; Android 10; SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36',
         'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        'referer': cfg.targetOrigin + '/',
+        'referer': check.url.origin + '/',
       },
     },
     cfg,
-    true
+    true,
+    fetch,
+    { followHtmlInterstitials: true }
   );
 
   if (!result.ok) {
-    return htmlResponse(renderErrorPage('无法访问源站', result.error, '/__reader__'), result.status || 502);
+    return htmlResponse(renderErrorPage('无法访问源站', result.error, '/__origin__'), result.status || 502);
   }
 
-  const rawHtml = await result.response.text();
-  const data = extractReaderData(rawHtml, result.finalUrl, cfg.targetOrigin);
+  const rawHtml = result.bodyText !== null ? result.bodyText : await result.response.text();
+  const data = extractReaderData(rawHtml, result.finalUrl, cfg.targetOrigin, result.candidateOrigins);
   const safeStatus = result.response.status >= 300 && result.response.status < 400 ? 200 : result.response.status;
-  return htmlResponse(renderReaderPage(data, Boolean(cfg.accessPassword)), safeStatus >= 400 ? safeStatus : 200);
+  const pageHtml = renderReaderPage(data, Boolean(cfg.accessPassword));
+  const resp = htmlResponse(pageHtml, safeStatus >= 400 ? safeStatus : 200);
+
+  const finalOrigin = new URL(result.finalUrl).origin;
+  const isHttps = reqUrl.protocol === 'https:';
+  if (finalOrigin !== activeOrigin) {
+    return appendSetCookies(resp, [buildCookieString(ORIGIN_COOKIE_NAME, finalOrigin, AUTH_TTL_SECONDS, isHttps, false)]);
+  }
+  return resp;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Pure HTML4 / ES5 / CSS2 Pages (Reader, Login, Error)                       */
+/* Pure HTML4 / ES5 / CSS2 Pages (Reader, Origin Manager, Login, Error)       */
 /* -------------------------------------------------------------------------- */
 
 function renderReaderPage(data, authEnabled) {
@@ -1611,6 +2012,39 @@ function renderReaderPage(data, authEnabled) {
     mode: 'reader',
     authEnabled,
   });
+
+  // Candidate dispatch origins box (shown prominently when multiple lines exist)
+  let dispatchHtml = '';
+  if (data.candidateOrigins && data.candidateOrigins.length > 0) {
+    const lineBtns = [];
+    for (let i = 0; i < data.candidateOrigins.length; i++) {
+      const cUrl = data.candidateOrigins[i];
+      lineBtns.push(
+        '<div style="margin:8px 0;">' +
+        '<a class="dp-link" style="display:inline-block;margin:0 8px 4px 0;background:#065f46;border-color:#34d399;" href="/__reader__?url=' + escapeHtml(encodeURIComponent(cUrl)) + '">线路 ' + (i + 1) + '（阅读模式）：' + escapeHtml(cUrl.slice(0, 60)) + '</a>' +
+        '<a class="dp-small-link" href="/__go__?url=' + escapeHtml(encodeURIComponent(cUrl)) + '">用完整代理打开线路 ' + (i + 1) + '</a>' +
+        '</div>'
+      );
+    }
+    dispatchHtml = [
+      '<div class="dp-box" style="border-color:#34d399;">',
+      '<h2 class="dp-h2" style="color:#6ee7b7;">检测到分配线路（' + data.candidateOrigins.length + '）— 点击直接进入（零跳转）</h2>',
+      lineBtns.join('\n'),
+      '</div>',
+    ].join('\n');
+  }
+
+  // Manual origin switch bar (pure HTML form, 200 OK directly)
+  const originBarHtml = [
+    '<div class="dp-box">',
+    '<form method="get" action="/__origin__">',
+    '<input type="hidden" name="mode" value="reader">',
+    '<input type="text" name="url" class="dp-input" placeholder="手动输入分配的源站网址（如 https://xxx.com）" value="">',
+    '<button type="submit" class="dp-btn">切换线路</button>',
+    '<a class="dp-small-link" style="margin-left:10px;" href="/__origin__?reset=1">重置回默认入口</a>',
+    '</form>',
+    '</div>',
+  ].join('\n');
 
   let searchHtml = '';
   if (data.searchForm) {
@@ -1687,11 +2121,11 @@ function renderReaderPage(data, authEnabled) {
       '<div>' + linkItems.join('\n') + '</div>',
       '</div>',
     ].join('\n');
-  } else {
+  } else if (!dispatchHtml) {
     linksHtml = [
       '<div class="dp-box">',
       '<h2 class="dp-h2">未提取到静态链接</h2>',
-      '<p class="dp-p">目标页面可能是纯前端 JS 动态渲染（SPA）。你可以点击顶部“完整代理模式”尝试加载，或在更现代的浏览器中打开。</p>',
+      '<p class="dp-p">目标页面可能是纯前端 JS 动态渲染（SPA），或需要先完成线路选择。你可以点击顶部“完整代理模式”或“换线路”手动输入源站网址。</p>',
       '</div>',
     ].join('\n');
   }
@@ -1717,8 +2151,8 @@ function renderReaderPage(data, authEnabled) {
     '.dp-h2{margin:0 0 10px 0;font-size:19px;color:#fbbf24;border-bottom:1px solid #374151;padding-bottom:6px;}',
     '.dp-p{margin:8px 0;color:#e5e7eb;font-size:16px;}',
     '.dp-meta{margin:4px 0 0 0;color:#9ca3af;font-size:13px;word-break:break-all;}',
-    '.dp-input{width:70%;padding:10px;font-size:17px;background:#1f2937;color:#ffffff;border:2px solid #4b5563;vertical-align:middle;}',
-    '.dp-btn{padding:10px 18px;font-size:17px;font-weight:bold;background:#b45309;color:#ffffff;border:2px solid #f59e0b;cursor:pointer;vertical-align:middle;margin-left:8px;}',
+    '.dp-input{width:62%;padding:10px;font-size:16px;background:#1f2937;color:#ffffff;border:2px solid #4b5563;vertical-align:middle;}',
+    '.dp-btn{padding:10px 16px;font-size:16px;font-weight:bold;background:#b45309;color:#ffffff;border:2px solid #f59e0b;cursor:pointer;vertical-align:middle;margin-left:8px;}',
     '.dp-btn:focus,.dp-input:focus{outline:none;border-color:#fde68a;}',
     '.dp-link{display:block;padding:12px 14px;margin:8px 0;background:#1f2937;color:#ffffff;text-decoration:none;border:2px solid #374151;font-size:17px;}',
     '.dp-link:focus,.dp-link:hover{background:#f59e0b;color:#111827;border-color:#fde68a;outline:none;font-weight:bold;}',
@@ -1741,13 +2175,64 @@ function renderReaderPage(data, authEnabled) {
     '<div class="dp-box">',
     '<h1 class="dp-h1">' + escapeHtml(data.title) + '</h1>',
     data.description ? '<p class="dp-p">' + escapeHtml(data.description) + '</p>' : '',
-    '<p class="dp-meta">源地址：' + escapeHtml(data.pageUrl) + '</p>',
+    '<p class="dp-meta">当前源地址：' + escapeHtml(data.pageUrl) + '</p>',
     '</div>',
+    dispatchHtml,
+    originBarHtml,
     searchHtml,
     mediaHtml,
     imagesHtml,
     linksHtml,
     paraHtml,
+    '</div>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+}
+
+function renderOriginManagerPage(activeOrigin, defaultOrigin, errorMsg, authEnabled) {
+  const toolbar = buildToolbarHtml({
+    currentUpstreamUrl: activeOrigin + '/',
+    mode: 'reader',
+    authEnabled,
+  });
+
+  return [
+    '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">',
+    '<html lang="zh-CN">',
+    '<head>',
+    '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
+    '<title>线路与源站管理 - 东片旧设备网关</title>',
+    '<style type="text/css">',
+    'body{margin:0;padding:0;background:#0b1120;color:#f3f4f6;font-family:sans-serif;font-size:17px;}',
+    '.dp-wrap{max-width:680px;margin:20px auto;padding:16px;}',
+    '.dp-card{background:#111827;border:2px solid #f59e0b;padding:20px;}',
+    'h1{margin:0 0 12px 0;font-size:23px;color:#fde68a;}',
+    'p{margin:8px 0;color:#d1d5db;word-break:break-all;}',
+    '.dp-err{background:#7f1d1d;border:1px solid #f87171;color:#fee2e2;padding:10px;margin:12px 0;}',
+    '.dp-input{width:100%;box-sizing:border-box;padding:12px;font-size:17px;background:#1f2937;color:#ffffff;border:2px solid #4b5563;margin:10px 0;}',
+    '.dp-btn{display:inline-block;padding:12px 18px;font-size:17px;font-weight:bold;background:#b45309;color:#ffffff;border:2px solid #f59e0b;cursor:pointer;text-decoration:none;margin:6px 8px 6px 0;}',
+    '.dp-btn-sec{background:#1f2937;border-color:#6b7280;}',
+    '</style>',
+    '</head>',
+    '<body>',
+    toolbar,
+    '<div class="dp-wrap">',
+    '<div class="dp-card">',
+    '<h1>切换分配的源站线路</h1>',
+    '<p>当前活跃源站：<strong>' + escapeHtml(activeOrigin) + '</strong></p>',
+    '<p>默认入口地址：' + escapeHtml(defaultOrigin) + '</p>',
+    errorMsg ? '<div class="dp-err">' + escapeHtml(errorMsg) + '</div>' : '',
+    '<form method="post" action="/__origin__">',
+    '<input type="text" name="url" class="dp-input" placeholder="粘贴跳转页分配的网址，例如 https://example.com" value="' + escapeHtml(activeOrigin) + '">',
+    '<div>',
+    '<button type="submit" name="mode" value="reader" class="dp-btn">进入精简阅读模式</button>',
+    '<button type="submit" name="mode" value="proxy" class="dp-btn dp-btn-sec">进入完整代理模式</button>',
+    '<a href="/__origin__?reset=1" class="dp-btn dp-btn-sec">重置回默认入口</a>',
+    '</div>',
+    '</form>',
+    '</div>',
     '</div>',
     '</body>',
     '</html>',
