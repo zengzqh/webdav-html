@@ -1,0 +1,15 @@
+{
+  "name": "dongpian-legacy-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Legacy WebView & TV-friendly Cloudflare Workers gateway/proxy for dongpian.ai",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "node --check src/index.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dongpian-legacy-web",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "TARGET_ORIGIN": "https://dongpian.ai",
+    "DEFAULT_MODE": "auto"
+  }
+}
