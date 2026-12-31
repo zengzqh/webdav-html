@@ -135,7 +135,8 @@
               <button type="button" id="refresh-files-btn" class="btn btn-outline btn-sm">刷新</button>
               <button type="button" id="mkdir-btn" class="btn btn-outline btn-sm">新建文件夹</button>
               <button type="button" id="remote-upload-btn" class="btn btn-outline btn-sm">离线上传 URL</button>
-              <label class="btn btn-primary btn-sm file-upload-label">
+              <button type="button" id="upload-settings-btn" class="btn btn-outline btn-sm" title="配置多线程分片上传的并发数与分片大小">多线程设置</button>
+              <label class="btn btn-primary btn-sm file-upload-label" title="自动切分并多线程并发上传，避免被 Cloudflare 中断">
                 本地上传
                 <input type="file" id="browser-upload-input" multiple hidden />
               </label>
@@ -383,7 +384,7 @@
         <button type="button" class="btn btn-icon" data-close-modal="remote-modal">✕</button>
       </div>
       <form id="remote-form" class="form-stack modal-body">
-        <p class="muted text-sm">Cloudflare Worker 会直接拉取远程文件流并实时 <code>PUT</code> 到目标 WebDAV，不经过您的本地设备，也不会把整个文件缓存在内存中。</p>
+        <p class="muted text-sm">Cloudflare Worker 会直接拉取远程文件并实时写入目标 WebDAV，不经过您的本地设备，也不会把整个文件缓存在内存中。若源站支持 <code>Range</code>，将自动改为 <strong>多线程分片直传</strong>（并发拉取 + 并发写入，避免长连接被 Cloudflare 掐断并显著提速）；否则回退为单流直传。</p>
         <label class="field">
           <span>目标 WebDAV 服务器</span>
           <select id="remote-server-select" required></select>
@@ -405,6 +406,59 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close-modal="remote-modal">取消</button>
           <button type="submit" class="btn btn-primary">开始流式传输</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：多线程上传设置 -->
+  <div id="upload-settings-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="upload-settings-modal"></div>
+    <div class="modal-dialog modal-sm">
+      <div class="modal-header">
+        <h3>多线程分片上传设置</h3>
+        <button type="button" class="btn btn-icon" data-close-modal="upload-settings-modal">✕</button>
+      </div>
+      <form id="upload-settings-form" class="form-stack modal-body">
+        <p class="muted text-sm">
+          大文件会被切分成多个分片并发上传，每个请求都很小且很短，因此不会再被 Cloudflare 的
+          100MB 请求体上限或长连接超时（413 / 524 / 1102）中断；个别分片失败只会重试该分片。
+        </p>
+        <label class="field">
+          <span>传输模式</span>
+          <select id="up-mode-select">
+            <option value="multipart">多线程分片（推荐，自动探测服务器能力）</option>
+            <option value="stream">单流上传（兼容性最好，大文件可能被中断）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>并发分片数（线程数）</span>
+          <select id="up-concurrency-select">
+            <option value="1">1（串行，最省带宽）</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4" selected>4（推荐）</option>
+            <option value="6">6</option>
+            <option value="8">8（最快，弱网慎用）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>单个分片大小</span>
+          <select id="up-chunk-select">
+            <option value="4">4 MiB</option>
+            <option value="8" selected>8 MiB（推荐，Cloudflare 安全值）</option>
+            <option value="16">16 MiB</option>
+            <option value="24">24 MiB</option>
+            <option value="32">32 MiB（Nextcloud 等服务端限速时更快）</option>
+          </select>
+        </label>
+        <p class="muted text-xs">
+          提示：Nextcloud / ownCloud 使用原生分片接口（最少 5 MiB/片）；支持 sabre/dav PATCH 或 Content-Range
+          局部写入的服务端使用「并发写偏移」模式；两者都不支持时会自动回退单流上传。
+        </p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="upload-settings-modal">取消</button>
+          <button type="submit" class="btn btn-primary">保存设置</button>
         </div>
       </form>
     </div>

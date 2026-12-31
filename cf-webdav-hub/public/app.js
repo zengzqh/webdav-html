@@ -222,6 +222,9 @@ function renderTransferDrawer() {
       const etaText = t.status === 'running' ? formatEta(t.etaSeconds) : '';
       const fillClass = t.status === 'completed' ? 'completed' : t.status === 'failed' ? 'failed' : '';
       const metaRight = [pctText, speedText, etaText].filter(Boolean).join(' · ');
+      const chunkText = t.chunksTotal
+        ? `分片 ${t.chunksDone || 0}/${t.chunksTotal}${t.concurrency ? ` · ${t.concurrency} 线程` : ''}`
+        : (t.mode || '');
 
       return `
         <div class="transfer-item">
@@ -236,6 +239,7 @@ function renderTransferDrawer() {
             <span>${escapeHtml(sizeText)}</span>
             <span>${escapeHtml(metaRight)}</span>
           </div>
+          ${chunkText ? `<div class="transfer-mode text-xs muted">${escapeHtml(chunkText)}</div>` : ''}
           ${t.error ? `<div class="text-xs text-danger" style="margin-top:4px">${escapeHtml(t.error)}</div>` : ''}
         </div>
       `;
@@ -508,12 +512,175 @@ function renderFilesView() {
   });
 }
 
-// ==================== Browser Upload (XHR with exact progress) ====================
+// ==================== 上传设置 / 并发限流 / 重试工具 ====================
 
-function uploadBrowserFile(file) {
+const UPLOAD_PREFS_KEY = 'wh_upload_prefs';
+const DEFAULT_UPLOAD_PREFS = {
+  multipart: true,        // 启用多线程分片上传
+  concurrency: 4,         // 并发分片（多线程）数量
+  chunkMiB: 8,            // 单个分片大小
+  streamThresholdMiB: 4,  // 小于该大小的文件直接单流上传，减少握手开销
+};
+// Cloudflare Workers 免费版单请求体上限约 100MB，超过就极可能被直接掐断
+const CF_SINGLE_REQUEST_WARN_BYTES = 90 * 1024 * 1024;
+const CHUNK_REQUEST_TIMEOUT_MS = 180000;
+
+function getUploadPrefs() {
+  let stored = {};
+  try {
+    stored = JSON.parse(localStorage.getItem(UPLOAD_PREFS_KEY) || '{}') || {};
+  } catch {
+    stored = {};
+  }
+  const prefs = { ...DEFAULT_UPLOAD_PREFS, ...stored };
+  prefs.multipart = prefs.multipart !== false;
+  prefs.concurrency = Math.min(8, Math.max(1, Number(prefs.concurrency) || DEFAULT_UPLOAD_PREFS.concurrency));
+  prefs.chunkMiB = Math.min(64, Math.max(1, Number(prefs.chunkMiB) || DEFAULT_UPLOAD_PREFS.chunkMiB));
+  prefs.streamThresholdMiB = Math.min(100, Math.max(0, Number(prefs.streamThresholdMiB) || 0));
+  return prefs;
+}
+
+function saveUploadPrefs(patch = {}) {
+  const next = { ...getUploadPrefs(), ...patch };
+  localStorage.setItem(UPLOAD_PREFS_KEY, JSON.stringify(next));
+  uploadLimiter = createLimiter(next.concurrency);
+  return next;
+}
+
+// 全局并发闸门：所有分片请求（含多个文件、离线直传）共享，避免浏览器连接数爆炸
+function createLimiter(maxConcurrency) {
+  let active = 0;
+  let max = Math.max(1, Number(maxConcurrency) || 1);
+  const waiting = [];
+  const pump = () => {
+    while (active < max && waiting.length > 0) {
+      active += 1;
+      const resolve = waiting.shift();
+      resolve();
+    }
+  };
+  const release = () => {
+    active = Math.max(0, active - 1);
+    pump();
+  };
+  return {
+    acquire() {
+      return new Promise((resolve) => {
+        waiting.push(resolve);
+        pump();
+      });
+    },
+    release,
+    setMax(nextMax) {
+      max = Math.max(1, Number(nextMax) || 1);
+      pump();
+    },
+  };
+}
+
+let uploadLimiter = null;
+function getUploadLimiter() {
+  if (!uploadLimiter) uploadLimiter = createLimiter(getUploadPrefs().concurrency);
+  return uploadLimiter;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function withRetry(fn, { retries = 4, baseDelayMs = 600 } = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastError = err;
+      if (err && err.fatal) break;
+      if (attempt === retries) break;
+      await sleep(Math.min(8000, baseDelayMs * 2 ** attempt) + Math.random() * 300);
+    }
+  }
+  throw lastError;
+}
+
+// 不抛异常的上传接口封装（分片相关接口需要读取错误码做回退判断）
+async function uploadApi(path, options = {}) {
+  let res;
+  try {
+    res = await fetch(path, { credentials: 'same-origin', ...options });
+  } catch (err) {
+    return { ok: false, error: `网络错误：${err.message || err}`, httpStatus: 0 };
+  }
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  if (res.status === 401) {
+    state.user = null;
+    renderAuthView();
+  }
+  return { ...data, httpStatus: res.status, ok: Boolean(data.ok) && res.ok };
+}
+
+const uploadCapsCache = new Map();
+const uploadCapsPending = new Map();
+
+async function getUploadCapabilities(serverId, dir) {
+  const key = `${serverId}|${dir}`;
+  const cached = uploadCapsCache.get(key);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.caps;
+  if (uploadCapsPending.has(key)) return uploadCapsPending.get(key);
+  const promise = (async () => {
+    const data = await uploadApi(
+      `/api/webdav/${serverId}/capabilities?dir=${encodeURIComponent(dir)}`
+    );
+    if (!data.ok || !data.capabilities) {
+      throw new Error(data.error || '无法探测该服务器的分片上传能力');
+    }
+    uploadCapsCache.set(key, { at: Date.now(), caps: data.capabilities });
+    return data.capabilities;
+  })().finally(() => uploadCapsPending.delete(key));
+  uploadCapsPending.set(key, promise);
+  return promise;
+}
+
+async function planUploadForFile(file) {
+  const prefs = getUploadPrefs();
+  const plan = { strategy: 'stream', chunkSize: 0, reason: '' };
+  if (!prefs.multipart) {
+    plan.reason = '已关闭多线程分片上传';
+    return plan;
+  }
+  if (file.size <= prefs.streamThresholdMiB * 1024 * 1024) {
+    plan.reason = '小文件直接单流上传';
+    return plan;
+  }
+  const caps = await getUploadCapabilities(state.activeServerId, state.currentPath);
+  const strategy = (caps.strategies || [])[0];
+  if (!strategy) {
+    plan.reason = '该服务器未提供分片写入接口';
+    return plan;
+  }
+  plan.strategy = strategy;
+  plan.caps = caps;
+  plan.chunkSize = Math.max(prefs.chunkMiB * 1024 * 1024, Number(caps.minChunkSize || 0));
+  plan.concurrency = prefs.concurrency;
+  return plan;
+}
+
+// ==================== 本地上传：单流（XHR，精确进度） ====================
+
+function uploadBrowserFileStream(file, note = '') {
   if (!state.activeServerId) {
     showToast('请先选择一个 WebDAV 服务器', 'error');
-    return;
+    return Promise.resolve();
+  }
+  if (file.size > CF_SINGLE_REQUEST_WARN_BYTES) {
+    showToast(
+      `「${file.name}」超过 90MB，Cloudflare 单请求上限可能中断单流上传，建议切换到支持分片的服务器`,
+      'warning',
+      6000
+    );
   }
   const server = state.servers.find((s) => s.id === state.activeServerId);
   const taskId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -524,75 +691,365 @@ function uploadBrowserFile(file) {
     taskType: 'browser_upload',
     filename: file.name,
     status: 'running',
+    mode: note || '单流上传',
     bytesTransferred: 0,
     totalBytes: file.size,
     speedBps: 0,
     etaSeconds: null,
   });
 
-  const xhr = new XMLHttpRequest();
-  const uploadUrl = `/api/webdav/${state.activeServerId}/upload?dir=${encodeURIComponent(state.currentPath)}&filename=${encodeURIComponent(file.name)}`;
-  xhr.open('PUT', uploadUrl, true);
-  xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    const uploadUrl = `/api/webdav/${state.activeServerId}/upload?dir=${encodeURIComponent(state.currentPath)}&filename=${encodeURIComponent(file.name)}`;
+    xhr.open('PUT', uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
 
-  xhr.upload.onprogress = (e) => {
-    if (!e.lengthComputable) return;
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+      const speed = e.loaded / elapsed;
+      const eta = speed > 0 ? (e.total - e.loaded) / speed : null;
+      upsertTransfer({
+        id: taskId,
+        status: 'running',
+        bytesTransferred: e.loaded,
+        totalBytes: e.total,
+        speedBps: speed,
+        etaSeconds: eta,
+      });
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        upsertTransfer({
+          id: taskId,
+          status: 'completed',
+          bytesTransferred: file.size,
+          totalBytes: file.size,
+          speedBps: file.size / Math.max(0.001, (Date.now() - startedAt) / 1000),
+        });
+        showToast(`已上传：${file.name}`, 'success');
+        if (state.currentView === 'files') loadDirectory();
+        resolve({ ok: true, taskId });
+      } else {
+        let msg = `上传失败（HTTP ${xhr.status}）`;
+        if (xhr.status === 413) msg = '上传失败（HTTP 413）：文件超过 Cloudflare 单请求上限，请改用分片上传';
+        else if (xhr.status === 524 || xhr.status === 522) msg = `上传失败（HTTP ${xhr.status}）：连接被 Cloudflare 中断，建议改用多线程分片上传`;
+        try {
+          const j = JSON.parse(xhr.responseText);
+          if (j.error) msg = j.error;
+        } catch {
+          // ignore
+        }
+        upsertTransfer({ id: taskId, status: 'failed', error: msg });
+        showToast(msg, 'error');
+        apiFetch('/api/tasks/record', {
+          method: 'POST',
+          body: JSON.stringify({
+            taskType: 'browser_upload',
+            status: 'failed',
+            serverId: state.activeServerId,
+            serverName: server?.name || '',
+            targetPath: state.currentPath,
+            filename: file.name,
+            totalBytes: file.size,
+            errorMessage: msg,
+          }),
+        }).catch(() => {});
+        resolve({ ok: false, taskId, error: msg });
+      }
+    };
+
+    xhr.onerror = () => {
+      const msg = '网络错误或连接被中断';
+      upsertTransfer({ id: taskId, status: 'failed', error: msg });
+      showToast(`上传中断：${file.name}`, 'error');
+      resolve({ ok: false, taskId, error: msg });
+    };
+
+    xhr.send(file);
+  });
+}
+
+/**
+ * 采样校验：分片「按偏移写入」模式下，读回两小段数据与本地文件比对。
+ * 某些 WebDAV 服务端会接受 Content-Range 却忽略偏移（写入位置错误），
+ * 只有最终大小一致时无法发现，这里用两点采样兜底，发现损坏立即回退单流上传。
+ */
+async function verifyMultipartSamples(serverId, sessionId, file, strategy) {
+  // chunk-file（Nextcloud 原生分片）由服务端按分片序号组装，无需采样
+  if (strategy !== 'partial') return { ok: true, skipped: true };
+  const offsets = [Math.floor(file.size * 0.37), Math.floor(file.size * 0.83)];
+  for (const start of offsets) {
+    const length = Math.min(2048, file.size - start);
+    if (length <= 0) continue;
+    let res;
+    try {
+      res = await fetch(
+        `/api/webdav/${serverId}/session/${encodeURIComponent(sessionId)}/sample?start=${start}&length=${length}`,
+        { credentials: 'same-origin' }
+      );
+    } catch {
+      return { ok: true, skipped: true };
+    }
+    const contentType = res.headers.get('Content-Type') || '';
+    if (!res.ok || contentType.includes('application/json')) {
+      // 服务端不支持 Range 采样 → 跳过校验，不阻断上传
+      return { ok: true, skipped: true };
+    }
+    const remoteBytes = new Uint8Array(await res.arrayBuffer());
+    const localBytes = new Uint8Array(await file.slice(start, start + length).arrayBuffer());
+    if (remoteBytes.byteLength !== localBytes.byteLength) return { ok: false, start };
+    for (let i = 0; i < localBytes.length; i += 1) {
+      if (remoteBytes[i] !== localBytes[i]) return { ok: false, start };
+    }
+  }
+  return { ok: true };
+}
+
+// ==================== 本地上传：多线程分片（并发 + 自动重试） ====================
+
+/**
+ * 把文件切成固定大小的分片并并发上传，每个分片是一个独立的短请求：
+ *  - 单个请求体积远小于 Cloudflare 上限，不会被 413 拒绝
+ *  - 单个请求耗时很短，不会被 Cloudflare 的连接/CPU 限制中断
+ *  - 个别分片失败只重试该分片，整条上传不会前功尽弃
+ * 服务端把所有分片按偏移写入同一个临时文件，最后 MOVE 成正式文件。
+ */
+async function uploadFileMultipart(file, plan) {
+  const serverId = state.activeServerId;
+  const targetDir = state.currentPath;
+  const server = state.servers.find((s) => s.id === serverId);
+  const prefs = getUploadPrefs();
+  const limiter = getUploadLimiter();
+  const taskId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const startedAt = Date.now();
+  const strategyLabel = plan.strategy === 'chunk-file' ? '分片并发' : '分片局部写入';
+
+  upsertTransfer({
+    id: taskId,
+    taskType: 'browser_upload',
+    filename: file.name,
+    status: 'connecting',
+    mode: `${strategyLabel} · ${prefs.concurrency} 线程`,
+    bytesTransferred: 0,
+    totalBytes: file.size,
+    speedBps: 0,
+    chunksDone: 0,
+    chunksTotal: 0,
+    concurrency: prefs.concurrency,
+  });
+
+  const session = await uploadApi(`/api/webdav/${serverId}/session`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      dir: targetDir,
+      filename: file.name,
+      totalBytes: file.size,
+      strategy: plan.strategy,
+      chunkSize: plan.chunkSize,
+    }),
+  });
+
+  if (!session.ok || !session.sessionId) {
+    const err = new Error(session.error || '创建分片上传会话失败');
+    err.code = session.code;
+    err.fallback = true;
+    throw err;
+  }
+
+  const sessionId = session.sessionId;
+  const chunkSize = Number(session.chunkSize) || plan.chunkSize;
+  const totalChunks = Number(session.totalChunks) || Math.max(1, Math.ceil(file.size / chunkSize));
+  let bytesDone = 0;
+  let chunksDone = 0;
+
+  upsertTransfer({
+    id: taskId,
+    status: 'running',
+    totalBytes: file.size,
+    chunksTotal: totalChunks,
+    chunksDone: 0,
+    concurrency: prefs.concurrency,
+    sessionId,
+  });
+
+  const renderProgress = () => {
     const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
-    const speed = e.loaded / elapsed;
-    const eta = speed > 0 ? (e.total - e.loaded) / speed : null;
+    const speed = bytesDone / elapsed;
+    const eta = speed > 0 ? (file.size - bytesDone) / speed : null;
     upsertTransfer({
       id: taskId,
       status: 'running',
-      bytesTransferred: e.loaded,
-      totalBytes: e.total,
+      bytesTransferred: bytesDone,
+      totalBytes: file.size,
       speedBps: speed,
       etaSeconds: eta,
+      chunksDone,
+      chunksTotal: totalChunks,
+      concurrency: prefs.concurrency,
     });
   };
 
-  xhr.onload = () => {
-    if (xhr.status >= 200 && xhr.status < 300) {
-      upsertTransfer({
-        id: taskId,
-        status: 'completed',
-        bytesTransferred: file.size,
-        totalBytes: file.size,
-        speedBps: file.size / Math.max(0.001, (Date.now() - startedAt) / 1000),
-      });
-      showToast(`已上传：${file.name}`, 'success');
-      loadDirectory();
-    } else {
-      let msg = `上传失败（HTTP ${xhr.status}）`;
-      try {
-        const j = JSON.parse(xhr.responseText);
-        if (j.error) msg = j.error;
-      } catch {
-        // ignore
-      }
-      upsertTransfer({ id: taskId, status: 'failed', error: msg });
-      showToast(msg, 'error');
-      apiFetch('/api/tasks/record', {
-        method: 'POST',
-        body: JSON.stringify({
-          taskType: 'browser_upload',
-          status: 'failed',
-          serverId: state.activeServerId,
-          serverName: server?.name || '',
-          targetPath: state.currentPath,
-          filename: file.name,
-          totalBytes: file.size,
-          errorMessage: msg,
-        }),
-      }).catch(() => {});
+  try {
+    const indexes = Array.from({ length: totalChunks }, (_, i) => i);
+    await Promise.all(
+      indexes.map(async (index) => {
+        const start = index * chunkSize;
+        const end = Math.min(start + chunkSize, file.size);
+        const length = end - start;
+        const blob = file.slice(start, end);
+
+        await withRetry(
+          async () => {
+            await limiter.acquire();
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), CHUNK_REQUEST_TIMEOUT_MS);
+            try {
+              const res = await fetch(
+                `/api/webdav/${serverId}/chunk?sessionId=${encodeURIComponent(sessionId)}&index=${index}`,
+                {
+                  method: 'PUT',
+                  credentials: 'same-origin',
+                  headers: {
+                    'Content-Type': file.type || 'application/octet-stream',
+                    'X-Chunk-Length': String(length),
+                  },
+                  body: blob,
+                  signal: controller.signal,
+                }
+              );
+              if (!res.ok) {
+                let msg = `分片 ${index + 1}/${totalChunks} 写入失败（HTTP ${res.status}）`;
+                let code = '';
+                try {
+                  const payload = await res.json();
+                  if (payload.error) msg = payload.error;
+                  code = payload.code || '';
+                } catch {
+                  // ignore
+                }
+                const retryable =
+                  res.status === 408 || res.status === 429 || res.status >= 500;
+                const err = new Error(msg);
+                err.code = code;
+                err.status = res.status;
+                err.fatal = !retryable;
+                throw err;
+              }
+            } finally {
+              clearTimeout(timer);
+              limiter.release();
+            }
+          },
+          { retries: 4 }
+        );
+
+        bytesDone += length;
+        chunksDone += 1;
+        renderProgress();
+      })
+    );
+
+    // 合并前做采样校验，避免服务端忽略偏移造成静默损坏
+    upsertTransfer({ id: taskId, status: 'running', mode: '分片校验中…' });
+    const sampleResult = await verifyMultipartSamples(serverId, sessionId, file, session.strategy || plan.strategy);
+    if (!sampleResult.ok) {
+      const err = new Error(`服务端分片写入校验失败（偏移 ${sampleResult.start} 字节处数据不一致）`);
+      err.code = 'SAMPLE_MISMATCH';
+      err.fallback = true;
+      throw err;
     }
-  };
 
-  xhr.onerror = () => {
-    upsertTransfer({ id: taskId, status: 'failed', error: '网络错误或连接中断' });
-    showToast(`上传中断：${file.name}`, 'error');
-  };
+    const finished = await uploadApi(`/api/webdav/${serverId}/session/${encodeURIComponent(sessionId)}/finish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ elapsedSeconds: (Date.now() - startedAt) / 1000 }),
+    });
 
-  xhr.send(file);
+    if (!finished.ok) {
+      const err = new Error(finished.error || '合并分片失败');
+      err.code = finished.code;
+      err.fallback = true;
+      throw err;
+    }
+
+    const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+    upsertTransfer({
+      id: taskId,
+      status: 'completed',
+      mode: `${strategyLabel} · ${prefs.concurrency} 线程`,
+      bytesTransferred: finished.bytesTransferred || file.size,
+      totalBytes: finished.totalBytes || file.size,
+      speedBps: finished.speedBps || file.size / elapsed,
+      chunksDone: totalChunks,
+      chunksTotal: totalChunks,
+    });
+    showToast(`已上传：${file.name}（${totalChunks} 分片 · ${prefs.concurrency} 线程）`, 'success');
+    if (state.currentView === 'files') loadDirectory();
+    return { ok: true, taskId, strategy: finished.strategy || plan.strategy };
+  } catch (err) {
+    // 清理服务端临时文件 / Nextcloud uploads 目录，避免残留
+    uploadApi(`/api/webdav/${serverId}/session/${encodeURIComponent(sessionId)}/abort`, {
+      method: 'DELETE',
+    }).catch(() => {});
+    upsertTransfer({ id: taskId, status: 'failed', error: err.message });
+    throw err;
+  }
+}
+
+// ==================== 本地上传入口：自动选择多线程分片 / 单流 ====================
+
+async function queueBrowserUploads(files) {
+  if (!state.activeServerId) {
+    showToast('请先选择一个 WebDAV 服务器', 'error');
+    return;
+  }
+  if (!files || files.length === 0) return;
+  if (files.length > 1) {
+    showToast(`开始上传 ${files.length} 个文件（自动多线程分片）`, 'info');
+  }
+
+  const jobs = files.map(async (file) => {
+    let plan = { strategy: 'stream', reason: '' };
+    try {
+      plan = await planUploadForFile(file);
+    } catch (err) {
+      plan = { strategy: 'stream', reason: err.message };
+    }
+
+    if (plan.strategy !== 'stream') {
+      try {
+        await uploadFileMultipart(file, plan);
+        return;
+      } catch (err) {
+        const fallbackAllowed = err.fallback || err.code === 'SIZE_MISMATCH' || err.code === 'PARTIAL_UNSUPPORTED';
+        const msg = `「${file.name}」分片上传失败：${err.message}${fallbackAllowed ? '，已回退单流上传' : ''}`;
+        showToast(msg, fallbackAllowed ? 'warning' : 'error', 6000);
+        if (!fallbackAllowed) {
+          apiFetch('/api/tasks/record', {
+            method: 'POST',
+            body: JSON.stringify({
+              taskType: 'browser_upload',
+              status: 'failed',
+              serverId: state.activeServerId,
+              serverName: state.servers.find((s) => s.id === state.activeServerId)?.name || '',
+              targetPath: state.currentPath,
+              filename: file.name,
+              totalBytes: file.size,
+              errorMessage: err.message,
+            }),
+          }).catch(() => {});
+          return;
+        }
+      }
+    }
+
+    await uploadBrowserFileStream(file, plan.reason || '单流上传');
+  });
+
+  await Promise.all(jobs);
 }
 
 // ==================== Browser Download (fetch + ReadableStream getReader) ====================
@@ -691,6 +1148,191 @@ async function downloadFileWithProgress(filePath, filename, expectedSize = 0) {
     upsertTransfer({ id: taskId, status: 'failed', error: err.message });
     showToast(err.message, 'error');
   }
+}
+
+// ==================== 离线 URL 直传：多线程分片（源站支持 Range 时） ====================
+
+/**
+ * 源站支持 Range 时，把远程文件按区间切成多个分片，浏览器并发触发多个
+ * 「Worker 拉一段 → 立即写入 WebDAV」的短请求：
+ *  - 每个请求只存活几秒，不会被 Cloudflare 的长连接限制杀死
+ *  - 多分片并发把单条链路的带宽叠加起来，明显提速
+ * 源站不支持 Range / 分片失败时自动回退到原来的单流 SSE 直传。
+ */
+async function runRemoteMultipartTransfer(payload) {
+  const serverId = payload.serverId;
+  const prefs = getUploadPrefs();
+  const limiter = getUploadLimiter();
+  const taskId = `rem-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const startedAt = Date.now();
+  const totalBytes = Number(payload.contentLength) || 0;
+  const filename = payload.filename || payload.sourceUrl.split('/').pop() || '远程文件';
+  const targetDir = payload.targetDir || '/';
+
+  upsertTransfer({
+    id: taskId,
+    taskType: 'remote_upload',
+    filename,
+    status: 'connecting',
+    mode: `分片并发直传 · ${prefs.concurrency} 线程`,
+    bytesTransferred: 0,
+    totalBytes,
+    speedBps: 0,
+    chunksDone: 0,
+    chunksTotal: 0,
+    concurrency: prefs.concurrency,
+  });
+
+  let strategy = '';
+  try {
+    const caps = await getUploadCapabilities(serverId, targetDir);
+    strategy = (caps.strategies || [])[0] || '';
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+  if (!strategy) return { ok: false, error: '目标 WebDAV 不支持分片写入' };
+
+  const session = await uploadApi(`/api/webdav/${serverId}/session`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      dir: targetDir,
+      filename,
+      totalBytes,
+      strategy,
+      chunkSize: prefs.chunkMiB * 1024 * 1024,
+      taskType: 'remote_upload',
+      sourceUrl: payload.sourceUrl,
+    }),
+  });
+  if (!session.ok || !session.sessionId) {
+    return { ok: false, error: session.error || '创建分片直传会话失败' };
+  }
+
+  const sessionId = session.sessionId;
+  const chunkSize = Number(session.chunkSize) || prefs.chunkMiB * 1024 * 1024;
+  const totalChunks = Number(session.totalChunks) || Math.max(1, Math.ceil(totalBytes / chunkSize));
+  let bytesDone = 0;
+  let chunksDone = 0;
+
+  upsertTransfer({
+    id: taskId,
+    status: 'running',
+    totalBytes,
+    chunksTotal: totalChunks,
+    chunksDone: 0,
+    concurrency: prefs.concurrency,
+    sessionId,
+  });
+
+  const renderProgress = () => {
+    const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+    const speed = bytesDone / elapsed;
+    const eta = speed > 0 ? (totalBytes - bytesDone) / speed : null;
+    upsertTransfer({
+      id: taskId,
+      status: 'running',
+      bytesTransferred: bytesDone,
+      totalBytes,
+      speedBps: speed,
+      etaSeconds: eta,
+      chunksDone,
+      chunksTotal: totalChunks,
+      concurrency: prefs.concurrency,
+    });
+  };
+
+  try {
+    const indexes = Array.from({ length: totalChunks }, (_, i) => i);
+    await Promise.all(
+      indexes.map(async (index) => {
+        const start = index * chunkSize;
+        const end = Math.min(start + chunkSize, totalBytes);
+        const length = end - start;
+
+        await withRetry(
+          async () => {
+            await limiter.acquire();
+            try {
+              const res = await uploadApi(`/api/webdav/${serverId}/remote-chunk`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sessionId, index }),
+              });
+              if (!res.ok) {
+                const err = new Error(res.error || `分片 ${index + 1}/${totalChunks} 直传失败`);
+                err.code = res.code;
+                err.fatal = res.code === 'RANGE_UNSUPPORTED' || res.httpStatus === 409 || res.httpStatus === 400;
+                throw err;
+              }
+            } finally {
+              limiter.release();
+            }
+          },
+          { retries: 3 }
+        );
+
+        bytesDone += length;
+        chunksDone += 1;
+        renderProgress();
+      })
+    );
+
+    const finished = await uploadApi(`/api/webdav/${serverId}/session/${encodeURIComponent(sessionId)}/finish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ elapsedSeconds: (Date.now() - startedAt) / 1000 }),
+    });
+
+    if (!finished.ok) {
+      await uploadApi(`/api/webdav/${serverId}/session/${encodeURIComponent(sessionId)}/abort`, { method: 'DELETE' }).catch(() => {});
+      return { ok: false, error: finished.error || '分片合并失败' };
+    }
+
+    upsertTransfer({
+      id: taskId,
+      status: 'completed',
+      bytesTransferred: finished.bytesTransferred || totalBytes,
+      totalBytes: finished.totalBytes || totalBytes,
+      speedBps: finished.speedBps || totalBytes / Math.max(0.001, (Date.now() - startedAt) / 1000),
+      chunksDone: totalChunks,
+      chunksTotal: totalChunks,
+    });
+    showToast(`离线直传完成：${filename}（${totalChunks} 分片 · ${prefs.concurrency} 线程）`, 'success');
+    if (state.activeServerId === serverId && state.currentView === 'files') loadDirectory();
+    return { ok: true };
+  } catch (err) {
+    await uploadApi(`/api/webdav/${serverId}/session/${encodeURIComponent(sessionId)}/abort`, { method: 'DELETE' }).catch(() => {});
+    upsertTransfer({ id: taskId, status: 'failed', error: err.message });
+    return { ok: false, error: err.message };
+  }
+}
+
+/** 离线直传统一入口：优先多线程分片，失败或源站不支持 Range 时回退单流 SSE。 */
+async function startRemoteUpload(payload) {
+  const prefs = getUploadPrefs();
+  if (prefs.multipart) {
+    try {
+      const planRes = await uploadApi('/api/transfer/remote-plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceUrl: payload.sourceUrl }),
+      });
+      const bigEnough = Number(planRes.contentLength || 0) > prefs.streamThresholdMiB * 1024 * 1024;
+      if (planRes.ok && planRes.rangeSupported && bigEnough) {
+        const result = await runRemoteMultipartTransfer({
+          ...payload,
+          filename: payload.filename || planRes.filename || '',
+          contentLength: planRes.contentLength,
+        });
+        if (result.ok) return result;
+        showToast(`多线程直传失败（${result.error}），已回退单流直传`, 'warning', 6000);
+      }
+    } catch (err) {
+      showToast(`多线程直传探测失败（${err.message}），已回退单流直传`, 'warning', 5000);
+    }
+  }
+  return startRemoteUploadStream(payload);
 }
 
 // ==================== Direct URL-to-WebDAV Streaming Remote Upload (SSE) ====================
@@ -1252,8 +1894,37 @@ function bindEvents() {
 
   $('browser-upload-input').addEventListener('change', (e) => {
     const files = Array.from(e.target.files || []);
-    for (const file of files) uploadBrowserFile(file);
     e.target.value = '';
+    if (files.length > 0) queueBrowserUploads(files);
+  });
+
+  // 多线程上传设置
+  const syncUploadSettingsForm = () => {
+    const prefs = getUploadPrefs();
+    $('up-mode-select').value = prefs.multipart ? 'multipart' : 'stream';
+    $('up-concurrency-select').value = String(prefs.concurrency);
+    $('up-chunk-select').value = String(prefs.chunkMiB);
+  };
+  $('upload-settings-btn').addEventListener('click', () => {
+    syncUploadSettingsForm();
+    openModal('upload-settings-modal');
+  });
+  $('upload-settings-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveUploadPrefs({
+      multipart: $('up-mode-select').value === 'multipart',
+      concurrency: Number($('up-concurrency-select').value) || 4,
+      chunkMiB: Number($('up-chunk-select').value) || 8,
+    });
+    closeModal('upload-settings-modal');
+    uploadCapsCache.clear();
+    const prefs = getUploadPrefs();
+    showToast(
+      prefs.multipart
+        ? `已启用多线程分片上传：${prefs.concurrency} 线程 · 每片 ${prefs.chunkMiB} MiB`
+        : '已切换为单流上传模式',
+      'success'
+    );
   });
 
   // Remote URL Upload
@@ -1275,7 +1946,7 @@ function bindEvents() {
       filename: $('remote-filename-input').value.trim(),
     };
     closeModal('remote-modal');
-    startRemoteUploadStream(payload);
+    startRemoteUpload(payload);
   });
 
   // Drawer
