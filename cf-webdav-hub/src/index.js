@@ -742,6 +742,53 @@ function isSuccessStatus(status) {
   return status >= 200 && status < 300;
 }
 
+function isRedirectStatus(status) {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+function isReadableStream(body) {
+  return Boolean(body && typeof body === 'object' && typeof body.pipeTo === 'function' && typeof body.getReader === 'function');
+}
+
+async function readErrorSnippet(res, maxLen = 180) {
+  try {
+    const text = await res.text();
+    return text.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * WebDAV 写入用 fetch：流式 body 补 duplex，禁止自动跟随重定向（否则 PUT 会被改成 GET、body 丢失）。
+ * 若 body 已缓冲，遇到 301/302/307/308 会用原方法重试一次 Location。
+ */
+async function davFetch(url, init = {}, env = null) {
+  const headers = { ...(init.headers || {}) };
+  const body = init.body;
+  const opts = {
+    ...init,
+    headers,
+    redirect: init.redirect || 'manual',
+  };
+  if (isReadableStream(body) && opts.duplex == null) opts.duplex = 'half';
+
+  let res = await fetch(url, opts);
+  if (env && isRedirectStatus(res.status) && !isReadableStream(body)) {
+    const location = res.headers.get('Location');
+    if (location) {
+      try {
+        const nextUrl = new URL(location, url).toString();
+        validateExternalUrl(nextUrl, env, 'WebDAV 地址');
+        res = await fetch(nextUrl, { ...opts, redirect: 'manual' });
+      } catch {
+        // 保持原始重定向响应用于上层报错
+      }
+    }
+  }
+  return res;
+}
+
 /**
  * Nextcloud / ownCloud 的分片上传目录（uploads）基地址。
  * 例如 base_url = https://cloud.example.com/remote.php/dav/files/alice/sub
@@ -792,7 +839,11 @@ async function detectUploadCapabilities(server, env, probeDir = '/') {
   const dirPath = normalizePath(probeDir || '/');
   const dirUrl = buildWebDavTargetUrl(server, dirPath, true);
   const token = randomHex(5);
-  const probeUrl = buildWebDavTargetUrl(server, normalizePath(`${dirPath}/.cfhub-probe-${token}`), false);
+  // 部分网盘（坚果云等）禁止以 "." 开头的隐藏文件，探测失败会被误判为「不能上传」
+  const probeNames = [
+    normalizePath(`${dirPath}/.cfhub-probe-${token}`),
+    normalizePath(`${dirPath}/cfhub-probe-${token}.txt`),
+  ];
 
   const caps = {
     strategies: [],
@@ -805,48 +856,79 @@ async function detectUploadCapabilities(server, env, probeDir = '/') {
     probedAt: Date.now(),
   };
 
-  const [optionsRes, probePutRes] = await Promise.all([
-    fetch(dirUrl, { method: 'OPTIONS', headers: baseHeaders }).catch(() => null),
-    fetch(probeUrl, {
-      method: 'PUT',
-      headers: { ...baseHeaders, 'Content-Type': 'text/plain' },
-      body: 'cfhub',
-    }).catch(() => null),
-  ]);
+  const probeFetch = (url, init) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    return fetch(url, { ...init, signal: controller.signal, redirect: 'manual' })
+      .catch(() => null)
+      .finally(() => clearTimeout(timer));
+  };
 
+  const optionsRes = await probeFetch(dirUrl, { method: 'OPTIONS', headers: baseHeaders });
   caps.serverHeader = optionsRes?.headers.get('Server') || '';
   caps.allow = optionsRes?.headers.get('Allow') || '';
 
-  const probeCreated = Boolean(probePutRes && isSuccessStatus(probePutRes.status));
+  let probeUrl = '';
+  let probeCreated = false;
+  for (const probePath of probeNames) {
+    probeUrl = buildWebDavTargetUrl(server, probePath, false);
+    const probePutRes = await probeFetch(probeUrl, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'Content-Type': 'text/plain', Overwrite: 'T' },
+      body: 'cfhub',
+    });
+    if (probePutRes && isSuccessStatus(probePutRes.status)) {
+      probeCreated = true;
+      break;
+    }
+  }
+
   if (probeCreated) {
-    const fileOptionsRes = await fetch(probeUrl, { method: 'OPTIONS', headers: baseHeaders }).catch(() => null);
+    const fileOptionsRes = await probeFetch(probeUrl, { method: 'OPTIONS', headers: baseHeaders });
     const fileAllow = (fileOptionsRes?.headers.get('Allow') || '').toUpperCase();
+
+    // 必须真实试写 PATCH，不能只看 Allow：很多服务端声明了 PATCH 却不是 sabre 局部更新
     if (fileAllow.includes('PATCH')) {
-      caps.partialMethod = 'PATCH';
-    } else {
-      // 探测通用局部 PUT（如 nginx-dav 等支持 Content-Range 的服务端）
-      const partialRes = await fetch(probeUrl, {
-        method: 'PUT',
-        headers: { ...baseHeaders, 'Content-Type': 'text/plain', 'Content-Range': 'bytes 0-1/5' },
+      const patchRes = await probeFetch(probeUrl, {
+        method: 'PATCH',
+        headers: {
+          ...baseHeaders,
+          'Content-Type': 'application/x-sabredav-partialupdate',
+          'Content-Range': 'bytes 0-1/5',
+        },
         body: 'XY',
-      }).catch(() => null);
+      });
+      if (patchRes && isSuccessStatus(patchRes.status)) {
+        const headRes = await probeFetch(probeUrl, { method: 'HEAD', headers: baseHeaders });
+        const size = parseInt(headRes?.headers.get('Content-Length') || '-1', 10);
+        if (size === 5) caps.partialMethod = 'PATCH';
+      }
+    }
+
+    if (!caps.partialMethod) {
+      // 探测通用局部 PUT（如 nginx-dav 等支持 Content-Range 的服务端）
+      const partialRes = await probeFetch(probeUrl, {
+        method: 'PUT',
+        headers: { ...baseHeaders, 'Content-Type': 'text/plain', 'Content-Range': 'bytes 0-1/5', Overwrite: 'T' },
+        body: 'XY',
+      });
       if (partialRes && isSuccessStatus(partialRes.status)) {
-        const headRes = await fetch(probeUrl, { method: 'HEAD', headers: baseHeaders }).catch(() => null);
+        const headRes = await probeFetch(probeUrl, { method: 'HEAD', headers: baseHeaders });
         const size = parseInt(headRes?.headers.get('Content-Length') || '-1', 10);
         if (size === 5) caps.partialMethod = 'PUT';
       }
     }
-    await fetch(probeUrl, { method: 'DELETE', headers: baseHeaders }).catch(() => {});
+    await probeFetch(probeUrl, { method: 'DELETE', headers: baseHeaders });
   }
 
   const uploadsBase = deriveNextCloudUploadsBase(server);
   if (uploadsBase) {
     const probeUploadsUrl = `${uploadsBase}/cfhub-probe-${token}/`;
-    const mkcolRes = await fetch(probeUploadsUrl, { method: 'MKCOL', headers: baseHeaders }).catch(() => null);
+    const mkcolRes = await probeFetch(probeUploadsUrl, { method: 'MKCOL', headers: baseHeaders });
     if (mkcolRes && (isSuccessStatus(mkcolRes.status) || mkcolRes.status === 405)) {
       caps.nextcloud = true;
       caps.minChunkSize = NC_MIN_CHUNK_BYTES;
-      await fetch(probeUploadsUrl, { method: 'DELETE', headers: baseHeaders }).catch(() => {});
+      await probeFetch(probeUploadsUrl, { method: 'DELETE', headers: baseHeaders });
     }
   }
 
@@ -862,25 +944,64 @@ async function detectUploadCapabilities(server, env, probeDir = '/') {
 /**
  * 用 FixedLengthStream 保证上游收到精确 Content-Length，避免部分 WebDAV / 分片接口
  * 对 chunked 传输的兼容问题。
+ *
+ * 注意：length<=0 时绝不能包 FixedLengthStream(0)，否则会把真实请求体丢掉，上传空文件。
  */
 function bodyWithExactLength(body, length, headers) {
-  if (typeof FixedLengthStream === 'function' && body && typeof body.pipeTo === 'function') {
+  const n = Number(length) || 0;
+  if (n > 0 && typeof FixedLengthStream === 'function' && isReadableStream(body)) {
     try {
-      const fixed = new FixedLengthStream(length);
+      const fixed = new FixedLengthStream(n);
       body.pipeTo(fixed.writable).catch(() => {});
       return fixed.readable;
     } catch {
       // 退化为原始流
     }
   }
-  if (length > 0) headers['Content-Length'] = String(length);
+  if (n > 0 && headers) headers['Content-Length'] = String(n);
   return body;
+}
+
+const BUFFERED_PUT_MAX_BYTES = 32 * 1024 * 1024;
+
+async function bufferStreamIfSmall(body, length, maxBytes = BUFFERED_PUT_MAX_BYTES) {
+  const n = Number(length) || 0;
+  if (!body) return { body: null, length: 0 };
+  if (n > 0 && n <= maxBytes && isReadableStream(body)) {
+    const buf = await new Response(body).arrayBuffer();
+    return { body: buf, length: buf.byteLength };
+  }
+  if (typeof body === 'object' && body instanceof ArrayBuffer) {
+    return { body, length: body.byteLength };
+  }
+  if (ArrayBuffer.isView(body)) {
+    return { body, length: body.byteLength };
+  }
+  return { body, length: n };
+}
+
+/**
+ * 向 WebDAV 写入（PUT/PATCH）。中小体积优先缓冲成 ArrayBuffer，确保带上 Content-Length，
+ * 兼容 Alist / nginx-dav / 坚果云 等拒绝 chunked 的服务端。
+ */
+async function davWrite(url, { method = 'PUT', headers = {}, body, length, env = null, contentType } = {}) {
+  const h = { ...headers, Overwrite: 'T' };
+  if (contentType) h['Content-Type'] = contentType;
+  const prepared = await bufferStreamIfSmall(body, length);
+  let payload = prepared.body;
+  const n = prepared.length;
+  if (payload instanceof ArrayBuffer || ArrayBuffer.isView(payload)) {
+    h['Content-Length'] = String(n);
+  } else {
+    payload = bodyWithExactLength(payload, n, h);
+  }
+  return davFetch(url, { method, headers: h, body: payload }, env);
 }
 
 /**
  * 把单个分片写到目标 WebDAV（局部写入）或 Nextcloud 分片目录。
  */
-async function writeSessionChunk({ server, session, index, body, length, contentType, baseHeaders }) {
+async function writeSessionChunk({ server, session, index, body, length, contentType, baseHeaders, env = null }) {
   const chunkSize = Number(session.chunk_size) || DEFAULT_CHUNK_BYTES;
   const totalBytes = Number(session.total_bytes) || 0;
   const start = index * chunkSize;
@@ -912,16 +1033,20 @@ async function writeSessionChunk({ server, session, index, body, length, content
       err.status = 502;
       throw err;
     }
-    headers['Content-Type'] = contentType || 'application/octet-stream';
     const chunkUrl = `${uploadsBase}/${session.id}/${padChunkName(index)}`;
-    const res = await fetch(chunkUrl, {
+    const res = await davWrite(chunkUrl, {
       method: 'PUT',
       headers,
-      body: bodyWithExactLength(body, expectedLength, headers),
+      body,
+      length: expectedLength,
+      contentType: contentType || 'application/octet-stream',
+      env,
     });
-    if (!isSuccessStatus(res.status)) {
-      const err = new Error(`分片 ${index + 1} 写入失败（HTTP ${res.status}）`);
-      err.status = 502;
+    if (isRedirectStatus(res.status) || !isSuccessStatus(res.status)) {
+      const snippet = await readErrorSnippet(res);
+      const err = new Error(`分片 ${index + 1} 写入失败（HTTP ${res.status}）${snippet ? `：${snippet}` : ''}`);
+      err.status = res.status === 405 || res.status === 501 || res.status === 400 ? 409 : 502;
+      if (err.status === 409) err.code = 'PARTIAL_UNSUPPORTED';
       throw err;
     }
     return { index, start, end, bytes: expectedLength };
@@ -930,22 +1055,26 @@ async function writeSessionChunk({ server, session, index, body, length, content
   const tempUrl = buildWebDavTargetUrl(server, session.temp_path, false);
   const method = String(session.partial_method || 'PATCH').toUpperCase();
   headers['Content-Range'] = `bytes ${start}-${end - 1}/${totalBytes}`;
-  headers['Content-Type'] = method === 'PATCH'
-    ? 'application/x-sabredav-partialupdate'
-    : (contentType || 'application/octet-stream');
-  const res = await fetch(tempUrl, {
+  const res = await davWrite(tempUrl, {
     method,
     headers,
-    body: bodyWithExactLength(body, expectedLength, headers),
+    body,
+    length: expectedLength,
+    contentType: method === 'PATCH'
+      ? 'application/x-sabredav-partialupdate'
+      : (contentType || 'application/octet-stream'),
+    env,
   });
-  if (res.status === 405 || res.status === 501 || res.status === 400) {
-    const err = new Error(`目标服务器不支持分片局部写入（HTTP ${res.status}），已回退单流上传`);
+  if (res.status === 405 || res.status === 501 || res.status === 400 || isRedirectStatus(res.status)) {
+    const snippet = await readErrorSnippet(res);
+    const err = new Error(`目标服务器不支持分片局部写入（HTTP ${res.status}）${snippet ? `：${snippet}` : ''}，已回退单流上传`);
     err.status = 409;
     err.code = 'PARTIAL_UNSUPPORTED';
     throw err;
   }
   if (!isSuccessStatus(res.status)) {
-    const err = new Error(`分片 ${index + 1} 写入失败（HTTP ${res.status}）`);
+    const snippet = await readErrorSnippet(res);
+    const err = new Error(`分片 ${index + 1} 写入失败（HTTP ${res.status}）${snippet ? `：${snippet}` : ''}`);
     err.status = 502;
     throw err;
   }
@@ -1005,10 +1134,10 @@ async function finalizeUploadSession({ env, user, server, session, baseHeaders, 
 
   const moveHeaders = { ...baseHeaders, Destination: targetUrl, Overwrite: 'T' };
   if (totalBytes > 0) moveHeaders['OC-Total-Length'] = String(totalBytes);
-  const moveRes = await fetch(sourceUrl, {
+  const moveRes = await davFetch(sourceUrl, {
     method: 'MOVE',
     headers: moveHeaders,
-  }).catch((err) => ({ status: 0, error: err }));
+  }, env).catch((err) => ({ status: 0, error: err }));
 
   if (!isSuccessStatus(moveRes.status)) {
     return { ok: false, code: 'MOVE_FAILED', error: `合并分片失败（HTTP ${moveRes.status}）` };
@@ -1128,10 +1257,13 @@ async function createUploadSession({ env, user, server, baseHeaders, body, caps 
   if (strategy === 'partial') {
     tempPath = normalizePath(`${dir}/.${filename.slice(0, 80)}.cfpart-${sessionId.slice(4, 12)}`);
     const tempUrl = buildWebDavTargetUrl(server, tempPath, false);
-    const createRes = await fetch(tempUrl, {
+    const createRes = await davWrite(tempUrl, {
       method: 'PUT',
-      headers: { ...baseHeaders, 'Content-Type': 'application/octet-stream' },
+      headers: baseHeaders,
       body: new Uint8Array(0),
+      length: 0,
+      contentType: 'application/octet-stream',
+      env,
     }).catch(() => null);
     if (!createRes || !isSuccessStatus(createRes.status)) {
       return {
@@ -1143,7 +1275,7 @@ async function createUploadSession({ env, user, server, baseHeaders, body, caps 
   } else {
     const uploadsBase = deriveNextCloudUploadsBase(server);
     if (!uploadsBase) return { error: '无法定位 Nextcloud 分片上传目录', status: 409, code: 'NO_UPLOADS_DIR' };
-    const mkRes = await fetch(`${uploadsBase}/${sessionId}/`, { method: 'MKCOL', headers: baseHeaders }).catch(() => null);
+    const mkRes = await davFetch(`${uploadsBase}/${sessionId}/`, { method: 'MKCOL', headers: baseHeaders }, env).catch(() => null);
     if (!mkRes || !(isSuccessStatus(mkRes.status) || mkRes.status === 405)) {
       return {
         error: `无法创建分片上传目录（HTTP ${mkRes?.status ?? 'ERR'}），请改用单流上传`,
@@ -1578,22 +1710,27 @@ async function handleApi(request, env, ctx, url) {
       const targetPath = normalizePath(`${folderPath}/${filename}`);
       const targetUrl = buildWebDavTargetUrl(server, targetPath, false);
 
-      const contentLength = request.headers.get('Content-Length');
+      const contentLength = request.headers.get('Content-Length') || request.headers.get('X-File-Size');
       const contentType = request.headers.get('Content-Type') || 'application/octet-stream';
       const declaredLength = parseInt(contentLength || '0', 10) || 0;
-      const putHeaders = {
-        ...baseHeaders,
-        'Content-Type': contentType,
-      };
 
-      // 单流回退路径：已知长度时用 FixedLengthStream 定长转发（兼容不支持 chunked 的服务端），全程零缓冲
-      const res = await fetch(targetUrl, {
+      const res = await davWrite(targetUrl, {
         method: 'PUT',
-        headers: putHeaders,
-        body: bodyWithExactLength(request.body, declaredLength, putHeaders),
+        headers: baseHeaders,
+        body: request.body,
+        length: declaredLength,
+        contentType,
+        env,
       });
+      if (isRedirectStatus(res.status)) {
+        const loc = res.headers.get('Location') || '';
+        return errorResponse(
+          `WebDAV 上传被重定向（HTTP ${res.status}${loc ? ` → ${loc}` : ''}）。请把服务器 URL 改成最终地址后重试`,
+          502
+        );
+      }
       if (res.status >= 200 && res.status < 300) {
-        const sizeNum = parseInt(contentLength || '0', 10) || 0;
+        const sizeNum = declaredLength;
         const taskId = `up-${crypto.randomUUID().slice(0, 8)}`;
         await env.DB.prepare(
           `INSERT INTO transfer_tasks (id, user_id, server_id, server_name, task_type, source_url, target_path, filename, status, bytes_transferred, total_bytes, completed_at)
@@ -1603,7 +1740,8 @@ async function handleApi(request, env, ctx, url) {
           .run();
         return jsonResponse({ ok: true, path: targetPath, taskId });
       }
-      return errorResponse(`上传失败（HTTP ${res.status}）`, 502);
+      const snippet = await readErrorSnippet(res);
+      return errorResponse(`上传失败（HTTP ${res.status}）${snippet ? `：${snippet}` : ''}`, res.status === 401 ? 401 : 502);
     }
 
     if (action === 'download' && method === 'GET') {
@@ -1685,16 +1823,24 @@ async function handleApi(request, env, ctx, url) {
       const start = index * chunkSize;
       const expectedLength = Math.min(start + chunkSize, totalBytes) - start;
       if (!(index >= 0) || start >= totalBytes) return errorResponse('分片序号无效', 400);
-      const declaredLength = Number(request.headers.get('X-Chunk-Length') || expectedLength);
+      const declaredLength = Number(request.headers.get('X-Chunk-Length') || request.headers.get('X-File-Size') || expectedLength);
       try {
+        let chunkBody = request.body;
+        let chunkLength = declaredLength;
+        if (expectedLength > 0 && expectedLength <= BUFFERED_PUT_MAX_BYTES && request.body) {
+          const buf = await request.arrayBuffer();
+          chunkBody = buf;
+          chunkLength = buf.byteLength;
+        }
         const result = await writeSessionChunk({
           server,
           session,
           index,
-          body: request.body,
-          length: declaredLength,
+          body: chunkBody,
+          length: chunkLength,
           contentType: request.headers.get('Content-Type') || 'application/octet-stream',
           baseHeaders,
+          env,
         });
         return jsonResponse({ ok: true, ...result });
       } catch (err) {
@@ -1748,6 +1894,7 @@ async function handleApi(request, env, ctx, url) {
           length: end - start,
           contentType: 'application/octet-stream',
           baseHeaders,
+          env,
         });
         return jsonResponse({ ok: true, ...result });
       } catch (err) {
@@ -2004,6 +2151,7 @@ async function handleApi(request, env, ctx, url) {
         const webdavPutUrl = buildWebDavTargetUrl(server, targetPath, false);
         const putHeaders = {
           'Content-Type': contentType,
+          Overwrite: 'T',
         };
         const auth = buildBasicAuthHeader(server.username, server.password);
         if (auth) putHeaders['Authorization'] = auth;
@@ -2061,11 +2209,11 @@ async function handleApi(request, env, ctx, url) {
           bodyStream = bodyStream.pipeThrough(fls);
         }
 
-        const putRes = await fetch(webdavPutUrl, {
+        const putRes = await davFetch(webdavPutUrl, {
           method: 'PUT',
           headers: putHeaders,
           body: bodyStream,
-        });
+        }, env);
 
         if (!(putRes.status >= 200 && putRes.status < 300)) {
           const errSnippet = (await putRes.text().catch(() => '')).slice(0, 180);
