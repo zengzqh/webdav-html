@@ -291,15 +291,37 @@ async function ensureDatabaseReady(env) {
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
         FOREIGN KEY (server_id) REFERENCES webdav_servers(id) ON DELETE SET NULL
       )`,
+      `CREATE TABLE IF NOT EXISTS upload_sessions (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        server_id INTEGER NOT NULL,
+        strategy TEXT NOT NULL,
+        partial_method TEXT NOT NULL DEFAULT '',
+        target_path TEXT NOT NULL DEFAULT '',
+        temp_path TEXT NOT NULL DEFAULT '',
+        total_bytes INTEGER NOT NULL DEFAULT 0,
+        chunk_size INTEGER NOT NULL DEFAULT 0,
+        filename TEXT NOT NULL DEFAULT '',
+        task_type TEXT NOT NULL DEFAULT 'browser_upload',
+        source_url TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
       `CREATE INDEX IF NOT EXISTS idx_webdav_servers_owner ON webdav_servers(owner_id)`,
       `CREATE INDEX IF NOT EXISTS idx_webdav_servers_shared ON webdav_servers(is_shared)`,
       `CREATE INDEX IF NOT EXISTS idx_transfer_tasks_user ON transfer_tasks(user_id)`,
       `CREATE INDEX IF NOT EXISTS idx_transfer_tasks_status ON transfer_tasks(status)`,
       `CREATE INDEX IF NOT EXISTS idx_transfer_tasks_created ON transfer_tasks(created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_upload_sessions_user ON upload_sessions(user_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_upload_sessions_created ON upload_sessions(created_at)`,
     ];
     for (const sql of statements) {
       await env.DB.prepare(sql).run();
     }
+
+    // 清理历史残留的分片上传会话记录（临时文件由 createUploadSession 中的机会式清理负责删除）
+    await env.DB.prepare(`DELETE FROM upload_sessions WHERE created_at < datetime('now', '-7 days')`)
+      .run()
+      .catch(() => {});
 
     const row = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM users').first();
     if (!row || Number(row.cnt) === 0) {
@@ -692,6 +714,475 @@ async function performWebDavTest(server, env) {
     return { ok: false, status: res.status, latencyMs, message: `路径不存在（HTTP 404），请检查 URL 或根路径` };
   }
   return { ok: false, status: res.status, latencyMs, message: `WebDAV 返回异常状态（HTTP ${res.status}）` };
+}
+
+// ==================== 分片 / 多线程上传引擎 ====================
+// Cloudflare Workers 对单个请求的请求体大小与连接时长都有限制（免费版请求体约 100MB），
+// 超大文件「整包 PUT 穿过 Worker」极易被 Cloudflare 直接掐断（413 / 524 / 1102）。
+// 因此大文件改为「客户端切分 → 多个短请求并发 → 服务端按偏移写入 WebDAV」：
+//   1) chunk-file : Nextcloud / ownCloud 原生分片接口（MKCOL uploads 目录 → 并发 PUT 分片 → MOVE .file）
+//   2) partial    : WebDAV 局部写入（sabre/dav PATCH Content-Range，或通用 PUT Content-Range）
+// 每个分片请求体积可控、耗时很短，个别分片被中断时客户端只需重试该分片，整条上传不会失败。
+
+const CAPS_CACHE = new Map();
+const CAPS_TTL_MS = 10 * 60 * 1000;
+const MIN_CHUNK_BYTES = 1024 * 1024;
+const DEFAULT_CHUNK_BYTES = 8 * 1024 * 1024;
+const NC_MIN_CHUNK_BYTES = 5 * 1024 * 1024;
+const MAX_CHUNK_BYTES = 64 * 1024 * 1024;
+const PROPFIND_PROPS_XML = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:displayname/><D:getcontentlength/><D:getlastmodified/><D:getcontenttype/><D:resourcetype/></D:prop></D:propfind>`;
+
+function randomHex(byteCount = 6) {
+  const buf = new Uint8Array(byteCount);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function isSuccessStatus(status) {
+  return status >= 200 && status < 300;
+}
+
+/**
+ * Nextcloud / ownCloud 的分片上传目录（uploads）基地址。
+ * 例如 base_url = https://cloud.example.com/remote.php/dav/files/alice/sub
+ *  → https://cloud.example.com/remote.php/dav/uploads/alice
+ */
+function deriveNextCloudUploadsBase(server) {
+  let parsed;
+  try {
+    parsed = new URL(server.base_url);
+  } catch {
+    return null;
+  }
+  const path = parsed.pathname.replace(/\/+$/, '');
+  const match = path.match(/^(.*?)\/(remote\.php\/(?:dav|webdav))(?:$|\/)(.*)$/i);
+  if (!match) return null;
+  const [, prefix, endpoint, rest] = match;
+  const davRoot = endpoint.toLowerCase().includes('webdav')
+    ? `${prefix}/remote.php/dav`
+    : `${prefix}/${endpoint}`;
+  const userMatch = `/${rest}`.match(/\/files\/([^/]+)/i);
+  const davUser = userMatch ? decodeURIComponent(userMatch[1]) : (server.username || '').trim();
+  if (!davUser) return null;
+  return `${parsed.origin}${davRoot}/uploads/${encodeURIComponent(davUser)}`;
+}
+
+function padChunkName(index) {
+  return String(index).padStart(6, '0');
+}
+
+async function loadUploadSession(env, user, sessionId) {
+  if (!sessionId) return null;
+  const row = await env.DB.prepare('SELECT * FROM upload_sessions WHERE id = ?').bind(sessionId).first();
+  if (!row) return null;
+  if (user.role !== 'admin' && Number(row.user_id) !== Number(user.id)) return null;
+  return row;
+}
+
+/**
+ * 探测目标 WebDAV 目录支持的并发分片写入方式（结果缓存 10 分钟，避免每次上传都探测）。
+ */
+async function detectUploadCapabilities(server, env, probeDir = '/') {
+  const cacheKey = `${server.id}|${server.base_url}|${server.root_path}|${server.username}|${probeDir}`;
+  const cached = CAPS_CACHE.get(cacheKey);
+  if (cached && Date.now() - cached.at < CAPS_TTL_MS) return cached.caps;
+
+  const auth = buildBasicAuthHeader(server.username, server.password);
+  const baseHeaders = auth ? { Authorization: auth } : {};
+  const dirPath = normalizePath(probeDir || '/');
+  const dirUrl = buildWebDavTargetUrl(server, dirPath, true);
+  const token = randomHex(5);
+  const probeUrl = buildWebDavTargetUrl(server, normalizePath(`${dirPath}/.cfhub-probe-${token}`), false);
+
+  const caps = {
+    strategies: [],
+    partialMethod: null,
+    nextcloud: false,
+    minChunkSize: MIN_CHUNK_BYTES,
+    recommendedChunkSize: DEFAULT_CHUNK_BYTES,
+    serverHeader: '',
+    allow: '',
+    probedAt: Date.now(),
+  };
+
+  const [optionsRes, probePutRes] = await Promise.all([
+    fetch(dirUrl, { method: 'OPTIONS', headers: baseHeaders }).catch(() => null),
+    fetch(probeUrl, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'Content-Type': 'text/plain' },
+      body: 'cfhub',
+    }).catch(() => null),
+  ]);
+
+  caps.serverHeader = optionsRes?.headers.get('Server') || '';
+  caps.allow = optionsRes?.headers.get('Allow') || '';
+
+  const probeCreated = Boolean(probePutRes && isSuccessStatus(probePutRes.status));
+  if (probeCreated) {
+    const fileOptionsRes = await fetch(probeUrl, { method: 'OPTIONS', headers: baseHeaders }).catch(() => null);
+    const fileAllow = (fileOptionsRes?.headers.get('Allow') || '').toUpperCase();
+    if (fileAllow.includes('PATCH')) {
+      caps.partialMethod = 'PATCH';
+    } else {
+      // 探测通用局部 PUT（如 nginx-dav 等支持 Content-Range 的服务端）
+      const partialRes = await fetch(probeUrl, {
+        method: 'PUT',
+        headers: { ...baseHeaders, 'Content-Type': 'text/plain', 'Content-Range': 'bytes 0-1/5' },
+        body: 'XY',
+      }).catch(() => null);
+      if (partialRes && isSuccessStatus(partialRes.status)) {
+        const headRes = await fetch(probeUrl, { method: 'HEAD', headers: baseHeaders }).catch(() => null);
+        const size = parseInt(headRes?.headers.get('Content-Length') || '-1', 10);
+        if (size === 5) caps.partialMethod = 'PUT';
+      }
+    }
+    await fetch(probeUrl, { method: 'DELETE', headers: baseHeaders }).catch(() => {});
+  }
+
+  const uploadsBase = deriveNextCloudUploadsBase(server);
+  if (uploadsBase) {
+    const probeUploadsUrl = `${uploadsBase}/cfhub-probe-${token}/`;
+    const mkcolRes = await fetch(probeUploadsUrl, { method: 'MKCOL', headers: baseHeaders }).catch(() => null);
+    if (mkcolRes && (isSuccessStatus(mkcolRes.status) || mkcolRes.status === 405)) {
+      caps.nextcloud = true;
+      caps.minChunkSize = NC_MIN_CHUNK_BYTES;
+      await fetch(probeUploadsUrl, { method: 'DELETE', headers: baseHeaders }).catch(() => {});
+    }
+  }
+
+  // Nextcloud 原生分片优先（原子提交、无需临时文件），其次局部写入
+  if (caps.nextcloud) caps.strategies.push('chunk-file');
+  if (caps.partialMethod) caps.strategies.push('partial');
+
+  if (CAPS_CACHE.size > 500) CAPS_CACHE.clear();
+  CAPS_CACHE.set(cacheKey, { at: Date.now(), caps });
+  return caps;
+}
+
+/**
+ * 用 FixedLengthStream 保证上游收到精确 Content-Length，避免部分 WebDAV / 分片接口
+ * 对 chunked 传输的兼容问题。
+ */
+function bodyWithExactLength(body, length, headers) {
+  if (typeof FixedLengthStream === 'function' && body && typeof body.pipeTo === 'function') {
+    try {
+      const fixed = new FixedLengthStream(length);
+      body.pipeTo(fixed.writable).catch(() => {});
+      return fixed.readable;
+    } catch {
+      // 退化为原始流
+    }
+  }
+  if (length > 0) headers['Content-Length'] = String(length);
+  return body;
+}
+
+/**
+ * 把单个分片写到目标 WebDAV（局部写入）或 Nextcloud 分片目录。
+ */
+async function writeSessionChunk({ server, session, index, body, length, contentType, baseHeaders }) {
+  const chunkSize = Number(session.chunk_size) || DEFAULT_CHUNK_BYTES;
+  const totalBytes = Number(session.total_bytes) || 0;
+  const start = index * chunkSize;
+  const end = Math.min(start + chunkSize, totalBytes);
+  const expectedLength = end - start;
+
+  if (!(index >= 0) || start >= totalBytes) {
+    const err = new Error('分片序号无效');
+    err.status = 400;
+    throw err;
+  }
+  if (!body) {
+    const err = new Error('缺少分片数据');
+    err.status = 400;
+    throw err;
+  }
+  if (Number(length) !== expectedLength) {
+    const err = new Error(`分片长度不匹配（期望 ${expectedLength} 字节，实际 ${length} 字节）`);
+    err.status = 400;
+    throw err;
+  }
+
+  const headers = { ...baseHeaders };
+
+  if (session.strategy === 'chunk-file') {
+    const uploadsBase = deriveNextCloudUploadsBase(server);
+    if (!uploadsBase) {
+      const err = new Error('无法定位 Nextcloud 分片上传目录');
+      err.status = 502;
+      throw err;
+    }
+    headers['Content-Type'] = contentType || 'application/octet-stream';
+    const chunkUrl = `${uploadsBase}/${session.id}/${padChunkName(index)}`;
+    const res = await fetch(chunkUrl, {
+      method: 'PUT',
+      headers,
+      body: bodyWithExactLength(body, expectedLength, headers),
+    });
+    if (!isSuccessStatus(res.status)) {
+      const err = new Error(`分片 ${index + 1} 写入失败（HTTP ${res.status}）`);
+      err.status = 502;
+      throw err;
+    }
+    return { index, start, end, bytes: expectedLength };
+  }
+
+  const tempUrl = buildWebDavTargetUrl(server, session.temp_path, false);
+  const method = String(session.partial_method || 'PATCH').toUpperCase();
+  headers['Content-Range'] = `bytes ${start}-${end - 1}/${totalBytes}`;
+  headers['Content-Type'] = method === 'PATCH'
+    ? 'application/x-sabredav-partialupdate'
+    : (contentType || 'application/octet-stream');
+  const res = await fetch(tempUrl, {
+    method,
+    headers,
+    body: bodyWithExactLength(body, expectedLength, headers),
+  });
+  if (res.status === 405 || res.status === 501 || res.status === 400) {
+    const err = new Error(`目标服务器不支持分片局部写入（HTTP ${res.status}），已回退单流上传`);
+    err.status = 409;
+    err.code = 'PARTIAL_UNSUPPORTED';
+    throw err;
+  }
+  if (!isSuccessStatus(res.status)) {
+    const err = new Error(`分片 ${index + 1} 写入失败（HTTP ${res.status}）`);
+    err.status = 502;
+    throw err;
+  }
+  return { index, start, end, bytes: expectedLength };
+}
+
+async function finalizeUploadSession({ env, user, server, session, baseHeaders, elapsedSeconds = 0 }) {
+  const totalBytes = Number(session.total_bytes) || 0;
+  const targetPath = session.target_path;
+  const targetUrl = buildWebDavTargetUrl(server, targetPath, false);
+  const uploadsBase = deriveNextCloudUploadsBase(server);
+  let sourceUrl;
+  let actualSize = -1;
+
+  if (session.strategy === 'chunk-file') {
+    if (!uploadsBase) {
+      return { ok: false, code: 'NO_UPLOADS_DIR', error: '无法定位 Nextcloud 分片上传目录' };
+    }
+    sourceUrl = `${uploadsBase}/${session.id}/.file`;
+    const listRes = await fetch(`${uploadsBase}/${session.id}/`, {
+      method: 'PROPFIND',
+      headers: { ...baseHeaders, Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' },
+      body: PROPFIND_PROPS_XML,
+    }).catch(() => null);
+    if (listRes && isSuccessStatus(listRes.status)) {
+      const xml = await listRes.text().catch(() => '');
+      // 逐条 <D:response> 求和，跳过目录本身（collection），只统计分片文件
+      let total = 0;
+      let counted = 0;
+      for (const block of xml.split(/<\/[^>]*response>/i)) {
+        if (/<[^>]*collection[^>]*\/?>/i.test(block)) continue;
+        const sizeMatch = block.match(/<[^>]*getcontentlength[^>]*>(\d+)\s*</i);
+        if (sizeMatch) {
+          total += Number(sizeMatch[1]);
+          counted += 1;
+        }
+      }
+      if (counted > 0) actualSize = total;
+    }
+  } else {
+    sourceUrl = buildWebDavTargetUrl(server, session.temp_path, false);
+    const headRes = await fetch(sourceUrl, { method: 'HEAD', headers: baseHeaders }).catch(() => null);
+    if (headRes && isSuccessStatus(headRes.status)) {
+      const parsed = parseInt(headRes.headers.get('Content-Length') || '-1', 10);
+      actualSize = Number.isFinite(parsed) ? parsed : -1;
+    }
+  }
+
+  if (actualSize >= 0 && totalBytes > 0 && actualSize !== totalBytes) {
+    return {
+      ok: false,
+      code: 'SIZE_MISMATCH',
+      actualSize,
+      error: `分片写入校验失败：服务端最终大小 ${actualSize} 字节，期望 ${totalBytes} 字节`,
+    };
+  }
+
+  const moveHeaders = { ...baseHeaders, Destination: targetUrl, Overwrite: 'T' };
+  if (totalBytes > 0) moveHeaders['OC-Total-Length'] = String(totalBytes);
+  const moveRes = await fetch(sourceUrl, {
+    method: 'MOVE',
+    headers: moveHeaders,
+  }).catch((err) => ({ status: 0, error: err }));
+
+  if (!isSuccessStatus(moveRes.status)) {
+    return { ok: false, code: 'MOVE_FAILED', error: `合并分片失败（HTTP ${moveRes.status}）` };
+  }
+
+  // 校验最终文件大小（尽力而为，部分服务端 HEAD 不返回长度）
+  let finalSize = actualSize;
+  const headFinal = await fetch(targetUrl, { method: 'HEAD', headers: baseHeaders }).catch(() => null);
+  if (headFinal && isSuccessStatus(headFinal.status)) {
+    const parsed = parseInt(headFinal.headers.get('Content-Length') || '-1', 10);
+    if (Number.isFinite(parsed) && parsed >= 0) finalSize = parsed;
+  }
+
+  if (session.strategy === 'chunk-file' && uploadsBase) {
+    await fetch(`${uploadsBase}/${session.id}/`, { method: 'DELETE', headers: baseHeaders }).catch(() => {});
+  }
+  await env.DB.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(session.id).run().catch(() => {});
+
+  const elapsed = elapsedSeconds > 0 ? elapsedSeconds : 1;
+  const measured = finalSize > 0 ? finalSize : totalBytes;
+  const avgSpeed = measured / elapsed;
+  const taskId = `up-${crypto.randomUUID().slice(0, 8)}`;
+  await env.DB.prepare(
+    `INSERT INTO transfer_tasks (id, user_id, server_id, server_name, task_type, source_url, target_path, filename, status, bytes_transferred, total_bytes, speed_bps, completed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, datetime('now'))`
+  )
+    .bind(
+      taskId,
+      user.id,
+      server.id,
+      server.name,
+      session.task_type === 'remote_upload' ? 'remote_upload' : 'browser_upload',
+      session.source_url || '',
+      targetPath,
+      session.filename || '',
+      measured,
+      measured,
+      avgSpeed
+    )
+    .run()
+    .catch(() => {});
+
+  return {
+    ok: true,
+    taskId,
+    path: targetPath,
+    filename: session.filename || '',
+    bytesTransferred: measured,
+    totalBytes: measured,
+    speedBps: avgSpeed,
+    strategy: session.strategy,
+  };
+}
+
+async function abortUploadSession({ env, server, session, baseHeaders }) {
+  try {
+    if (session.strategy === 'chunk-file') {
+      const uploadsBase = deriveNextCloudUploadsBase(server);
+      if (uploadsBase) {
+        await fetch(`${uploadsBase}/${session.id}/`, { method: 'DELETE', headers: baseHeaders }).catch(() => {});
+      }
+    } else if (session.temp_path) {
+      await fetch(buildWebDavTargetUrl(server, session.temp_path, false), {
+        method: 'DELETE',
+        headers: baseHeaders,
+      }).catch(() => {});
+    }
+  } finally {
+    await env.DB.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(session.id).run().catch(() => {});
+  }
+}
+
+async function createUploadSession({ env, user, server, baseHeaders, body, caps }) {
+  const dir = normalizePath(body?.dir || '/');
+  const filename = sanitizeFilename(body?.filename || '');
+  const totalBytes = Math.max(0, Number(body?.totalBytes || 0));
+  const requestedStrategy = String(body?.strategy || 'auto');
+  const requestedChunkSize = Math.max(0, Number(body?.chunkSize || 0));
+  const taskType = body?.taskType === 'remote_upload' ? 'remote_upload' : 'browser_upload';
+  const sourceUrl = taskType === 'remote_upload' ? String(body?.sourceUrl || '') : '';
+
+  if (!filename) return { error: '缺少文件名', status: 400 };
+  if (!(totalBytes > 0)) return { error: '缺少文件大小，无法分片上传', status: 400 };
+  if (totalBytes > 10 * 1024 ** 4) return { error: '文件大小超出支持范围（上限 10TB）', status: 400 };
+
+  let strategy = ['chunk-file', 'partial'].includes(requestedStrategy) ? requestedStrategy : '';
+  if (!strategy || !caps.strategies.includes(strategy)) strategy = caps.strategies[0] || '';
+  if (!strategy) {
+    return { error: '该 WebDAV 服务器未检测到分片写入能力', status: 409, code: 'NO_MULTIPART' };
+  }
+
+  const chunkSize = Math.min(
+    Math.max(requestedChunkSize || caps.recommendedChunkSize || DEFAULT_CHUNK_BYTES, caps.minChunkSize || MIN_CHUNK_BYTES),
+    MAX_CHUNK_BYTES
+  );
+
+  // 顺带清理该用户在该服务器上的过期会话，避免临时文件长期残留（最多 5 条，尽力而为）
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM upload_sessions
+       WHERE server_id = ? AND user_id = ? AND created_at < datetime('now', '-1 day')
+       LIMIT 5`
+    )
+      .bind(server.id, user.id)
+      .all();
+    for (const stale of results || []) {
+      await abortUploadSession({ env, server, session: stale, baseHeaders });
+    }
+  } catch {
+    // 清理失败不影响本次上传
+  }
+
+  const sessionId = `upl-${crypto.randomUUID()}`;
+  const targetPath = normalizePath(`${dir}/${filename}`);
+  let tempPath = '';
+
+  if (strategy === 'partial') {
+    tempPath = normalizePath(`${dir}/.${filename.slice(0, 80)}.cfpart-${sessionId.slice(4, 12)}`);
+    const tempUrl = buildWebDavTargetUrl(server, tempPath, false);
+    const createRes = await fetch(tempUrl, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'Content-Type': 'application/octet-stream' },
+      body: new Uint8Array(0),
+    }).catch(() => null);
+    if (!createRes || !isSuccessStatus(createRes.status)) {
+      return {
+        error: `无法在目标目录创建临时文件（HTTP ${createRes?.status ?? 'ERR'}），请改用单流上传`,
+        status: 409,
+        code: 'TEMP_CREATE_FAILED',
+      };
+    }
+  } else {
+    const uploadsBase = deriveNextCloudUploadsBase(server);
+    if (!uploadsBase) return { error: '无法定位 Nextcloud 分片上传目录', status: 409, code: 'NO_UPLOADS_DIR' };
+    const mkRes = await fetch(`${uploadsBase}/${sessionId}/`, { method: 'MKCOL', headers: baseHeaders }).catch(() => null);
+    if (!mkRes || !(isSuccessStatus(mkRes.status) || mkRes.status === 405)) {
+      return {
+        error: `无法创建分片上传目录（HTTP ${mkRes?.status ?? 'ERR'}），请改用单流上传`,
+        status: 409,
+        code: 'MKCOL_FAILED',
+      };
+    }
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO upload_sessions
+       (id, user_id, server_id, strategy, partial_method, target_path, temp_path, total_bytes, chunk_size, filename, task_type, source_url)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      sessionId,
+      user.id,
+      server.id,
+      strategy,
+      strategy === 'partial' ? (caps.partialMethod || 'PATCH') : '',
+      targetPath,
+      tempPath,
+      totalBytes,
+      chunkSize,
+      filename,
+      taskType,
+      sourceUrl
+    )
+    .run();
+
+  return {
+    sessionId,
+    strategy,
+    chunkSize,
+    totalBytes,
+    totalChunks: Math.max(1, Math.ceil(totalBytes / chunkSize)),
+    targetPath,
+    tempPath,
+  };
 }
 
 // ==================== Main Worker Entry ====================
@@ -1089,17 +1580,17 @@ async function handleApi(request, env, ctx, url) {
 
       const contentLength = request.headers.get('Content-Length');
       const contentType = request.headers.get('Content-Type') || 'application/octet-stream';
+      const declaredLength = parseInt(contentLength || '0', 10) || 0;
       const putHeaders = {
         ...baseHeaders,
         'Content-Type': contentType,
       };
-      if (contentLength) putHeaders['Content-Length'] = contentLength;
 
-      // Stream request.body directly to WebDAV server without buffering
+      // 单流回退路径：已知长度时用 FixedLengthStream 定长转发（兼容不支持 chunked 的服务端），全程零缓冲
       const res = await fetch(targetUrl, {
         method: 'PUT',
         headers: putHeaders,
-        body: request.body,
+        body: bodyWithExactLength(request.body, declaredLength, putHeaders),
       });
       if (res.status >= 200 && res.status < 300) {
         const sizeNum = parseInt(contentLength || '0', 10) || 0;
@@ -1136,6 +1627,296 @@ async function handleApi(request, env, ctx, url) {
       headers.set('X-Content-Type-Options', 'nosniff');
       return new Response(res.body, { status: 200, headers });
     }
+  }
+
+  // ---- 分片 / 多线程上传路由（客户端切分 + 并发短请求，避免被 Cloudflare 掐断） ----
+  const capsMatch = pathname.match(/^\/api\/webdav\/(\d+)\/capabilities$/);
+  const chunkMatch = pathname.match(/^\/api\/webdav\/(\d+)\/chunk$/);
+  const remoteChunkMatch = pathname.match(/^\/api\/webdav\/(\d+)\/remote-chunk$/);
+  const fileSizeMatch = pathname.match(/^\/api\/webdav\/(\d+)\/filesize$/);
+  const sessionMatch = pathname.match(/^\/api\/webdav\/(\d+)\/session(?:\/([A-Za-z0-9_-]+))?(?:\/(finish|abort|sample))?$/);
+
+  const chunkRouteServerId = capsMatch?.[1] || chunkMatch?.[1] || remoteChunkMatch?.[1] || fileSizeMatch?.[1] || sessionMatch?.[1];
+  if (chunkRouteServerId) {
+    const server = await getAccessibleServer(env, Number(chunkRouteServerId), user);
+    if (!server) return errorResponse('未找到该 WebDAV 服务器或无权访问', 404);
+    validateExternalUrl(server.base_url, env, 'WebDAV 地址');
+    const authHeader = buildBasicAuthHeader(server.username, server.password);
+    const baseHeaders = authHeader ? { Authorization: authHeader } : {};
+
+    // 探测服务器支持的分片写入方式
+    if (capsMatch && method === 'GET') {
+      const probeDir = normalizePath(url.searchParams.get('dir') || '/');
+      const caps = await detectUploadCapabilities(server, env, probeDir);
+      return jsonResponse({
+        ok: true,
+        capabilities: {
+          strategies: caps.strategies,
+          multipart: caps.strategies.length > 0,
+          partialMethod: caps.partialMethod,
+          nextcloud: caps.nextcloud,
+          minChunkSize: caps.minChunkSize,
+          recommendedChunkSize: caps.recommendedChunkSize,
+          serverHeader: caps.serverHeader,
+        },
+      });
+    }
+
+    // 创建分片上传会话
+    if (sessionMatch && !sessionMatch[2] && method === 'POST') {
+      const body = await readJsonBody(request);
+      const dir = normalizePath(body?.dir || '/');
+      const caps = await detectUploadCapabilities(server, env, dir);
+      const created = await createUploadSession({ env, user, server, baseHeaders, body, caps });
+      if (created.error) {
+        return jsonResponse({ ok: false, code: created.code, error: created.error }, created.status || 400);
+      }
+      return jsonResponse({ ok: true, ...created, caps: { serverHeader: caps.serverHeader } });
+    }
+
+    // 写入单个分片
+    if (chunkMatch && method === 'PUT') {
+      const sessionId = url.searchParams.get('sessionId') || '';
+      const index = Number(url.searchParams.get('index') ?? '-1');
+      const session = await loadUploadSession(env, user, sessionId);
+      if (!session) return errorResponse('分片会话不存在或已过期', 404);
+      const chunkSize = Number(session.chunk_size) || DEFAULT_CHUNK_BYTES;
+      const totalBytes = Number(session.total_bytes) || 0;
+      const start = index * chunkSize;
+      const expectedLength = Math.min(start + chunkSize, totalBytes) - start;
+      if (!(index >= 0) || start >= totalBytes) return errorResponse('分片序号无效', 400);
+      const declaredLength = Number(request.headers.get('X-Chunk-Length') || expectedLength);
+      try {
+        const result = await writeSessionChunk({
+          server,
+          session,
+          index,
+          body: request.body,
+          length: declaredLength,
+          contentType: request.headers.get('Content-Type') || 'application/octet-stream',
+          baseHeaders,
+        });
+        return jsonResponse({ ok: true, ...result });
+      } catch (err) {
+        return errorResponse(err.message, err.status || 502, err.code);
+      }
+    }
+
+    // 离线直传：Worker 拉取源站 Range 片段并写入分片
+    if (remoteChunkMatch && method === 'POST') {
+      const body = await readJsonBody(request);
+      const sessionId = String(body?.sessionId || '');
+      const index = Number(body?.index ?? '-1');
+      const session = await loadUploadSession(env, user, sessionId);
+      if (!session) return errorResponse('分片会话不存在或已过期', 404);
+      if (!session.source_url) return errorResponse('该会话不是离线直传会话', 400);
+      const chunkSize = Number(session.chunk_size) || DEFAULT_CHUNK_BYTES;
+      const totalBytes = Number(session.total_bytes) || 0;
+      const start = index * chunkSize;
+      const end = Math.min(start + chunkSize, totalBytes);
+      if (!(index >= 0) || start >= totalBytes) return errorResponse('分片序号无效', 400);
+      validateExternalUrl(session.source_url, env, '远程文件 URL');
+
+      let rangeRes;
+      try {
+        rangeRes = await fetchWithSafeRedirects(session.source_url, env, {
+          method: 'GET',
+          headers: {
+            'User-Agent': 'cf-webdav-hub/1.0 (+Cloudflare Workers)',
+            Accept: '*/*',
+            Range: `bytes=${start}-${end - 1}`,
+          },
+        });
+      } catch (err) {
+        return errorResponse(`拉取远程分片失败：${err.message || err}`, 502);
+      }
+      const res = rangeRes.response;
+      if (res.status !== 206) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return errorResponse(`源站不支持分片下载（HTTP ${res.status}），已回退单流模式`, 409, 'RANGE_UNSUPPORTED');
+      }
+      try {
+        const result = await writeSessionChunk({
+          server,
+          session,
+          index,
+          body: res.body,
+          length: end - start,
+          contentType: 'application/octet-stream',
+          baseHeaders,
+        });
+        return jsonResponse({ ok: true, ...result });
+      } catch (err) {
+        return errorResponse(err.message, err.status || 502, err.code);
+      }
+    }
+
+    // 合并分片 / 局部写入校验并落盘
+    if (sessionMatch && sessionMatch[2] && sessionMatch[3] === 'finish' && method === 'POST') {
+      const session = await loadUploadSession(env, user, sessionMatch[2]);
+      if (!session) return errorResponse('分片会话不存在或已过期', 404);
+      const body = await readJsonBody(request);
+      const elapsedSeconds = Math.max(0, Number(body?.elapsedSeconds || url.searchParams.get('elapsed') || 0));
+      const result = await finalizeUploadSession({ env, user, server, session, baseHeaders, elapsedSeconds });
+      if (!result.ok) {
+        // 校验失败 / 合并失败：清理临时数据，让客户端回退单流上传
+        await abortUploadSession({ env, server, session, baseHeaders });
+        return jsonResponse({ ok: false, code: result.code, error: result.error, actualSize: result.actualSize }, 409);
+      }
+      return jsonResponse(result);
+    }
+
+    // 采样校验：读取已写入的一小段数据，供客户端比对，防止服务端忽略偏移导致静默损坏
+    if (sessionMatch && sessionMatch[2] && sessionMatch[3] === 'sample' && method === 'GET') {
+      const session = await loadUploadSession(env, user, sessionMatch[2]);
+      if (!session) return errorResponse('分片会话不存在或已过期', 404);
+      const totalBytes = Number(session.total_bytes) || 0;
+      const start = Math.max(0, Number(url.searchParams.get('start') || 0));
+      const wantLength = Math.min(65536, Math.max(1, Number(url.searchParams.get('length') || 512)));
+      if (start >= totalBytes) return errorResponse('采样偏移超出文件范围', 400);
+      const sampleLength = Math.min(wantLength, totalBytes - start);
+
+      let sampleUrl;
+      let rangeHeader;
+      if (session.strategy === 'chunk-file') {
+        const uploadsBase = deriveNextCloudUploadsBase(server);
+        if (!uploadsBase) return jsonResponse({ ok: false, code: 'SAMPLING_UNSUPPORTED', error: '无法定位分片目录' });
+        const chunkSize = Number(session.chunk_size) || DEFAULT_CHUNK_BYTES;
+        const chunkIndex = Math.floor(start / chunkSize);
+        const within = start - chunkIndex * chunkSize;
+        const chunkLength = Math.min(chunkSize, totalBytes - chunkIndex * chunkSize);
+        const end = Math.min(chunkLength - 1, within + sampleLength - 1);
+        sampleUrl = `${uploadsBase}/${session.id}/${padChunkName(chunkIndex)}`;
+        rangeHeader = `bytes=${within}-${end}`;
+      } else {
+        sampleUrl = buildWebDavTargetUrl(server, session.temp_path, false);
+        rangeHeader = `bytes=${start}-${start + sampleLength - 1}`;
+      }
+
+      const sampleRes = await fetch(sampleUrl, {
+        method: 'GET',
+        headers: { ...baseHeaders, Range: rangeHeader },
+      }).catch(() => null);
+      if (sampleRes && sampleRes.status === 206) {
+        const buf = await sampleRes.arrayBuffer();
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Cache-Control': 'no-store',
+            'X-Sample-Start': String(start),
+            'X-Sample-Length': String(buf.byteLength),
+          },
+        });
+      }
+      try {
+        await sampleRes?.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return jsonResponse({ ok: false, code: 'SAMPLING_UNSUPPORTED', error: `服务端不支持 Range 采样（HTTP ${sampleRes?.status ?? 0}）` });
+    }
+
+    // 中止分片上传并清理临时文件（DELETE /session/:id 或 POST /session/:id/abort 均可）
+    const abortBySessionId = sessionMatch && sessionMatch[2] && !sessionMatch[3] && method === 'DELETE';
+    const abortByPath = sessionMatch && sessionMatch[2] && sessionMatch[3] === 'abort';
+    if ((abortBySessionId || abortByPath) && (method === 'DELETE' || method === 'POST')) {
+      const session = await loadUploadSession(env, user, sessionMatch[2]);
+      if (!session) return jsonResponse({ ok: true });
+      await abortUploadSession({ env, server, session, baseHeaders });
+      return jsonResponse({ ok: true });
+    }
+
+    // 查询远端文件真实大小（用于上传校验与秒传判断）
+    if (fileSizeMatch && method === 'GET') {
+      const filePath = normalizePath(url.searchParams.get('path') || '');
+      if (!filePath || filePath === '/') return errorResponse('无效的文件路径', 400);
+      const targetUrl = buildWebDavTargetUrl(server, filePath, false);
+      const res = await fetch(targetUrl, { method: 'HEAD', headers: baseHeaders }).catch(() => null);
+      const size = parseInt(res?.headers.get('Content-Length') || '-1', 10);
+      return jsonResponse({
+        ok: Boolean(res && isSuccessStatus(res.status)),
+        exists: Boolean(res && isSuccessStatus(res.status)),
+        size: Number.isFinite(size) ? size : -1,
+        status: res?.status ?? 0,
+      });
+    }
+  }
+
+  // ---- 离线直传前置探测：源站是否支持 Range（决定能否使用多线程分片直传） ----
+  if (pathname === '/api/transfer/remote-plan' && method === 'POST') {
+    const body = await readJsonBody(request);
+    const sourceUrl = String(body?.sourceUrl || '').trim();
+    if (!sourceUrl) return errorResponse('请输入远程文件 URL', 400);
+    validateExternalUrl(sourceUrl, env, '远程文件 URL');
+
+    let contentLength = 0;
+    let contentType = '';
+    let contentDisposition = '';
+    let finalUrl = sourceUrl;
+    let rangeSupported = false;
+
+    try {
+      const head = await fetchWithSafeRedirects(sourceUrl, env, {
+        method: 'HEAD',
+        headers: {
+          'User-Agent': 'cf-webdav-hub/1.0 (+Cloudflare Workers)',
+          Accept: '*/*',
+        },
+      });
+      finalUrl = head.finalUrl || finalUrl;
+      if (head.response.ok) {
+        contentLength = parseInt(head.response.headers.get('Content-Length') || '0', 10) || 0;
+        contentType = head.response.headers.get('Content-Type') || '';
+        contentDisposition = head.response.headers.get('Content-Disposition') || '';
+      }
+    } catch {
+      // HEAD 不被支持时忽略，改用 Range 探测
+    }
+
+    try {
+      const probe = await fetchWithSafeRedirects(sourceUrl, env, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'cf-webdav-hub/1.0 (+Cloudflare Workers)',
+          Accept: '*/*',
+          Range: 'bytes=0-1',
+        },
+      });
+      finalUrl = probe.finalUrl || finalUrl;
+      const res = probe.response;
+      if (res.status === 206) {
+        rangeSupported = true;
+        const contentRange = res.headers.get('Content-Range') || '';
+        const totalMatch = contentRange.match(/\/\s*(\d+)\s*$/);
+        if (totalMatch) contentLength = Number(totalMatch[1]) || contentLength;
+        if (!contentType) contentType = res.headers.get('Content-Type') || '';
+        if (!contentDisposition) contentDisposition = res.headers.get('Content-Disposition') || '';
+      } else if (res.ok && !contentLength) {
+        contentLength = parseInt(res.headers.get('Content-Length') || '0', 10) || 0;
+        contentType = contentType || res.headers.get('Content-Type') || '';
+      }
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore
+      }
+    } catch {
+      // 忽略探测异常，由客户端回退单流模式
+    }
+
+    return jsonResponse({
+      ok: true,
+      finalUrl,
+      contentLength,
+      contentType,
+      rangeSupported,
+      filename: inferFilenameFromResponse(finalUrl, contentDisposition),
+    });
   }
 
   // ---- Direct URL-to-WebDAV Streaming Remote Upload (with live SSE progress) ----
@@ -1442,8 +2223,8 @@ async function handleApi(request, env, ctx, url) {
           sessionSecretConfigured: Boolean(env.SESSION_SECRET),
           encryptionKeyConfigured: Boolean(env.ENCRYPTION_KEY),
           allowPrivateUrls: String(env.ALLOW_PRIVATE_URLS || 'false').toLowerCase() === 'true',
-          streamingMode: 'TransformStream 端到端流式传输（零整文件内存缓冲，无需 R2）',
-          limitsNote: 'Cloudflare Workers 免费版单次请求存在 CPU 时间与子请求/连接时长限制，超大文件（如数 GB）建议分批传输或升级 Workers Paid。',
+          streamingMode: '分片并发上传（多线程）+ TransformStream 端到端流式传输（零整文件内存缓冲，无需 R2）',
+          limitsNote: 'Cloudflare Workers 免费版单次请求请求体上限约 100MB 且长连接会被中断；多线程分片上传把大文件拆成多个短请求并发写入 WebDAV，可避开限制并显著提速。',
         },
       });
     }

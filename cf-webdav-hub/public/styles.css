@@ -500,6 +500,10 @@ input:focus, select:focus { border-color: var(--primary); }
 }
 .progress-fill.completed { background: var(--success); }
 .progress-fill.failed { background: var(--danger); }
+.transfer-mode {
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
 .transfer-meta {
   display: flex;
   align-items: center;
@@ -571,6 +575,7 @@ input:focus, select:focus { border-color: var(--primary); }
 .toast.success { border-left: 4px solid var(--success); }
 .toast.error { border-left: 4px solid var(--danger); }
 .toast.info { border-left: 4px solid var(--primary); }
+.toast.warning { border-left: 4px solid var(--warning); }
 
 .mobile-only { display: none; }
 .sidebar-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 25; }

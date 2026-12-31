@@ -49,8 +49,26 @@ CREATE TABLE IF NOT EXISTS transfer_tasks (
   FOREIGN KEY (server_id) REFERENCES webdav_servers(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS upload_sessions (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  server_id INTEGER NOT NULL,
+  strategy TEXT NOT NULL,
+  partial_method TEXT NOT NULL DEFAULT '',
+  target_path TEXT NOT NULL DEFAULT '',
+  temp_path TEXT NOT NULL DEFAULT '',
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  chunk_size INTEGER NOT NULL DEFAULT 0,
+  filename TEXT NOT NULL DEFAULT '',
+  task_type TEXT NOT NULL DEFAULT 'browser_upload',
+  source_url TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_webdav_servers_owner ON webdav_servers(owner_id);
 CREATE INDEX IF NOT EXISTS idx_webdav_servers_shared ON webdav_servers(is_shared);
 CREATE INDEX IF NOT EXISTS idx_transfer_tasks_user ON transfer_tasks(user_id);
 CREATE INDEX IF NOT EXISTS idx_transfer_tasks_status ON transfer_tasks(status);
 CREATE INDEX IF NOT EXISTS idx_transfer_tasks_created ON transfer_tasks(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_user ON upload_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_created ON upload_sessions(created_at);
