@@ -125,6 +125,7 @@
 
       <!-- 视图 1：文件浏览器 -->
       <section id="view-files" class="content-section">
+        <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">松开鼠标即可上传文件</div>
         <div class="toolbar card">
           <div class="toolbar-row">
             <div id="breadcrumbs" class="breadcrumbs">
@@ -136,9 +137,9 @@
               <button type="button" id="mkdir-btn" class="btn btn-outline btn-sm">新建文件夹</button>
               <button type="button" id="remote-upload-btn" class="btn btn-outline btn-sm">离线上传 URL</button>
               <button type="button" id="upload-settings-btn" class="btn btn-outline btn-sm" title="配置多线程分片上传的并发数与分片大小">多线程设置</button>
-              <label class="btn btn-primary btn-sm file-upload-label" title="自动切分并多线程并发上传，避免被 Cloudflare 中断">
+              <label class="btn btn-primary btn-sm file-upload-label" title="自动切分并多线程并发上传，避免被 Cloudflare 中断。也可拖拽文件到窗口，或 Ctrl+V 粘贴。">
                 本地上传
-                <input type="file" id="browser-upload-input" multiple hidden />
+                <input type="file" id="browser-upload-input" class="file-input-hidden" multiple />
               </label>
             </div>
           </div>
@@ -148,6 +149,7 @@
           <div id="files-empty-state" class="empty-state">
             <p>还没有选择 WebDAV 服务器</p>
             <button type="button" id="empty-add-server-btn" class="btn btn-primary btn-sm">添加第一个 WebDAV 服务器</button>
+            <p class="muted text-xs" style="margin-top:12px">选择服务器后，可通过「本地上传」、拖拽文件或 Ctrl+V 粘贴上传</p>
           </div>
 
           <div id="files-table-wrap" class="table-wrap hidden">

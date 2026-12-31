@@ -634,11 +634,11 @@ async function getUploadCapabilities(serverId, dir) {
     const data = await uploadApi(
       `/api/webdav/${serverId}/capabilities?dir=${encodeURIComponent(dir)}`
     );
-    if (!data.ok || !data.capabilities) {
-      throw new Error(data.error || '无法探测该服务器的分片上传能力');
-    }
-    uploadCapsCache.set(key, { at: Date.now(), caps: data.capabilities });
-    return data.capabilities;
+    const caps = data.ok && data.capabilities
+      ? data.capabilities
+      : { strategies: [], multipart: false, minChunkSize: 1024 * 1024, recommendedChunkSize: 8 * 1024 * 1024 };
+    uploadCapsCache.set(key, { at: Date.now(), caps });
+    return caps;
   })().finally(() => uploadCapsPending.delete(key));
   uploadCapsPending.set(key, promise);
   return promise;
@@ -664,7 +664,8 @@ async function planUploadForFile(file) {
   plan.strategy = strategy;
   plan.caps = caps;
   plan.chunkSize = Math.max(prefs.chunkMiB * 1024 * 1024, Number(caps.minChunkSize || 0));
-  plan.concurrency = prefs.concurrency;
+  // 同一临时文件上的并发 Content-Range 写入在多数 WebDAV 上会互相覆盖，partial 强制串行
+  plan.concurrency = strategy === 'partial' ? 1 : prefs.concurrency;
   return plan;
 }
 
@@ -702,7 +703,9 @@ function uploadBrowserFileStream(file, note = '') {
     const xhr = new XMLHttpRequest();
     const uploadUrl = `/api/webdav/${state.activeServerId}/upload?dir=${encodeURIComponent(state.currentPath)}&filename=${encodeURIComponent(file.name)}`;
     xhr.open('PUT', uploadUrl, true);
+    xhr.withCredentials = true;
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('X-File-Size', String(file.size));
 
     xhr.upload.onprogress = (e) => {
       if (!e.lengthComputable) return;
@@ -822,6 +825,8 @@ async function uploadFileMultipart(file, plan) {
   const server = state.servers.find((s) => s.id === serverId);
   const prefs = getUploadPrefs();
   const limiter = getUploadLimiter();
+  const concurrency = Math.max(1, Number(plan.concurrency) || (plan.strategy === 'partial' ? 1 : prefs.concurrency));
+  const fileLimiter = plan.strategy === 'partial' ? createLimiter(1) : limiter;
   const taskId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const startedAt = Date.now();
   const strategyLabel = plan.strategy === 'chunk-file' ? '分片并发' : '分片局部写入';
@@ -831,13 +836,13 @@ async function uploadFileMultipart(file, plan) {
     taskType: 'browser_upload',
     filename: file.name,
     status: 'connecting',
-    mode: `${strategyLabel} · ${prefs.concurrency} 线程`,
+    mode: `${strategyLabel} · ${concurrency} 线程`,
     bytesTransferred: 0,
     totalBytes: file.size,
     speedBps: 0,
     chunksDone: 0,
     chunksTotal: 0,
-    concurrency: prefs.concurrency,
+    concurrency,
   });
 
   const session = await uploadApi(`/api/webdav/${serverId}/session`, {
@@ -871,7 +876,7 @@ async function uploadFileMultipart(file, plan) {
     totalBytes: file.size,
     chunksTotal: totalChunks,
     chunksDone: 0,
-    concurrency: prefs.concurrency,
+    concurrency,
     sessionId,
   });
 
@@ -888,7 +893,7 @@ async function uploadFileMultipart(file, plan) {
       etaSeconds: eta,
       chunksDone,
       chunksTotal: totalChunks,
-      concurrency: prefs.concurrency,
+      concurrency,
     });
   };
 
@@ -903,7 +908,8 @@ async function uploadFileMultipart(file, plan) {
 
         await withRetry(
           async () => {
-            await limiter.acquire();
+            await fileLimiter.acquire();
+            if (fileLimiter !== limiter) await limiter.acquire();
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), CHUNK_REQUEST_TIMEOUT_MS);
             try {
@@ -915,6 +921,7 @@ async function uploadFileMultipart(file, plan) {
                   headers: {
                     'Content-Type': file.type || 'application/octet-stream',
                     'X-Chunk-Length': String(length),
+                    'X-File-Size': String(length),
                   },
                   body: blob,
                   signal: controller.signal,
@@ -940,7 +947,8 @@ async function uploadFileMultipart(file, plan) {
               }
             } finally {
               clearTimeout(timer);
-              limiter.release();
+              if (fileLimiter !== limiter) limiter.release();
+              fileLimiter.release();
             }
           },
           { retries: 4 }
@@ -979,14 +987,14 @@ async function uploadFileMultipart(file, plan) {
     upsertTransfer({
       id: taskId,
       status: 'completed',
-      mode: `${strategyLabel} · ${prefs.concurrency} 线程`,
+      mode: `${strategyLabel} · ${concurrency} 线程`,
       bytesTransferred: finished.bytesTransferred || file.size,
       totalBytes: finished.totalBytes || file.size,
       speedBps: finished.speedBps || file.size / elapsed,
       chunksDone: totalChunks,
       chunksTotal: totalChunks,
     });
-    showToast(`已上传：${file.name}（${totalChunks} 分片 · ${prefs.concurrency} 线程）`, 'success');
+    showToast(`已上传：${file.name}（${totalChunks} 分片 · ${concurrency} 线程）`, 'success');
     if (state.currentView === 'files') loadDirectory();
     return { ok: true, taskId, strategy: finished.strategy || plan.strategy };
   } catch (err) {
@@ -1024,7 +1032,8 @@ async function queueBrowserUploads(files) {
         await uploadFileMultipart(file, plan);
         return;
       } catch (err) {
-        const fallbackAllowed = err.fallback || err.code === 'SIZE_MISMATCH' || err.code === 'PARTIAL_UNSUPPORTED';
+        const authFail = err.status === 401 || err.status === 403;
+        const fallbackAllowed = !authFail;
         const msg = `「${file.name}」分片上传失败：${err.message}${fallbackAllowed ? '，已回退单流上传' : ''}`;
         showToast(msg, fallbackAllowed ? 'warning' : 'error', 6000);
         if (!fallbackAllowed) {
@@ -1896,6 +1905,50 @@ function bindEvents() {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
     if (files.length > 0) queueBrowserUploads(files);
+  });
+
+  const collectDroppedFiles = (dataTransfer) => Array.from(dataTransfer?.files || []).filter((f) => f && f.size >= 0);
+
+  const filesView = $('view-files');
+  const dropOverlay = $('drop-overlay');
+  let dragDepth = 0;
+  const hasFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+  const setDropActive = (on) => {
+    dropOverlay?.classList.toggle('hidden', !on);
+    filesView?.classList.toggle('drop-active', on);
+  };
+  filesView?.addEventListener('dragenter', (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    setDropActive(true);
+  });
+  filesView?.addEventListener('dragover', (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  filesView?.addEventListener('dragleave', (e) => {
+    if (!hasFileDrag(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) setDropActive(false);
+  });
+  filesView?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    setDropActive(false);
+    const files = collectDroppedFiles(e.dataTransfer);
+    if (files.length) queueBrowserUploads(files);
+  });
+
+  document.addEventListener('paste', (e) => {
+    if (state.currentView !== 'files' || !state.user) return;
+    const files = Array.from(e.clipboardData?.files || []);
+    if (!files.length) return;
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
+    e.preventDefault();
+    queueBrowserUploads(files);
   });
 
   // 多线程上传设置
